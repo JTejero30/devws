@@ -1204,8 +1204,16 @@ def _svc_ctx(name: str):
 
 
 @app.post("/api/services/{name}/up")
-def api_up(name: str, force: bool = False):
+def api_up(name: str, force: bool = False, debug: bool = False):
+    """debug: con debugpy escuchando en su puerto de depuracion (solo python)."""
     svc, prof, port, p, wt_dir = _svc_ctx(name)
+    ddir = None
+    if debug:
+        cmd = service_cmd(svc, port, p)
+        if py_index(cmd) is None:
+            raise HTTPException(400, f"{svc['name']}: solo se depuran servicios que arrancan con "
+                                     "python (p. ej. ./.venv/bin/python -m uvicorn ...)")
+        ddir = debugpy_dir(cmd, py_index(cmd), p)
     if wt_dir is not None and deps_missing(svc["repo"], wt_dir):
         return {"ok": False, "error": "deps",
                 "msg": f"{svc['repo']}: el worktree no tiene instaladas sus dependencias; "
@@ -1251,7 +1259,12 @@ def api_up(name: str, force: bool = False):
     if zombis and not wait_port_free(port):
         return {"ok": False, "error": "port_conflict",
                 "msg": f"el puerto {port} sigue bloqueado por pids {zombis} tras matarlos"}
-    return _start_service(svc, port, killed, name=name, wt_dir=wt_dir, path=p)
+    if debug and port_open(debug_port_of(svc)) and not wait_port_free(debug_port_of(svc), 5):
+        dp = debug_port_of(svc)
+        return {"ok": False, "error": "port_conflict",
+                "msg": f"el puerto de depuracion {dp} esta ocupado por {port_pids(dp)}; "
+                       "cambialo con debug_port en el [[services]] de config.toml"}
+    return _start_service(svc, port, killed, name=name, wt_dir=wt_dir, path=p, debug=debug, debugpy=ddir)
 
 
 def log_tail(svc_id: str, chars: int = 4000) -> str:
@@ -1286,9 +1299,91 @@ def stray_pids(repo_name: str, exclude: set[int], wt_dir: Path | None = None) ->
     return out
 
 
+def service_cmd(svc: dict, port: int, p: Path) -> list[str]:
+    cmd = [a.replace("{port}", str(port)) for a in svc["cmd"]]
+    # ejecutable relativo al repo (./.venv/bin/python): en macOS/Linux Popen lo
+    # resuelve contra cwd, en Windows contra el cwd de devws; fijarlo al repo
+    if not Path(cmd[0]).is_absolute() and ("/" in cmd[0] or "\\" in cmd[0]):
+        cmd[0] = str(p / cmd[0])
+    return cmd
+
+
+DEBUG_PORT_BASE = 5678  # el puerto de debugpy por defecto; cada servicio, el suyo
+PY_EXE_RE = re.compile(r"python(\d+(\.\d+)*)?(\.exe)?", re.I)
+VSCODE_EXT_DIRS = ("~/.vscode/extensions", "~/.vscode-insiders/extensions")
+
+
+def py_index(cmd: list[str]) -> int | None:
+    """Posicion del python en el comando ("./.venv/bin/python -m uvicorn ...",
+    "uv run python ..."); None si no lanza python directamente."""
+    return next((i for i, a in enumerate(cmd) if PY_EXE_RE.fullmatch(Path(a).name)), None)
+
+
+def debug_port_of(svc: dict) -> int:
+    """Puerto de debugpy de un servicio: `debug_port` en su [[services]] o
+    DEBUG_PORT_BASE + su posicion en la config (fijo: el .code-workspace lo usa)."""
+    if svc.get("debug_port"):
+        return int(svc["debug_port"])
+    return DEBUG_PORT_BASE + next(i for i, s in enumerate(services()) if s["name"] == svc["name"])
+
+
+def vscode_debugpy() -> Path | None:
+    """debugpy que trae la extension Python Debugger de VS Code (la version mas nueva)."""
+    found = []
+    for base in VSCODE_EXT_DIRS:
+        for d in Path(base).expanduser().glob("ms-python.debugpy-*"):
+            libs = d / "bundled" / "libs"
+            if (libs / "debugpy").is_dir():
+                found.append((tuple(int(x) for x in re.findall(r"\d+", d.name)[:3]), str(libs)))
+    return Path(max(found)[1]) if found else None
+
+
+def debugpy_dir(cmd: list[str], i: int, p: Path) -> Path | None:
+    """Carpeta que poner en el PYTHONPATH para que el servicio tenga debugpy, o
+    None si su python ya lo tiene. Nunca se instala nada en el venv."""
+    if os.environ.get("DEVWS_DEBUGPY"):
+        return Path(os.environ["DEVWS_DEBUGPY"]).expanduser()
+    try:
+        res = subprocess.run([*cmd[:i + 1], "-c", "import debugpy"], cwd=p, capture_output=True,
+                             timeout=30, stdin=subprocess.DEVNULL)
+        if res.returncode == 0:
+            return None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    d = vscode_debugpy()
+    if d is None:
+        raise HTTPException(400, "no encuentro debugpy: instala en VS Code la extension "
+                                 "Python Debugger (ms-python.debugpy) o añade debugpy al venv del servicio")
+    return d
+
+
+def debug_cmd(cmd: list[str], i: int, dport: int) -> tuple[list[str], bool]:
+    """El comando con debugpy delante del programa y sin --reload (el recargador
+    lanza el servidor en otro proceso: los puntos de ruptura no llegarian)."""
+    out, skip, dropped = [], False, False
+    for a in cmd[i + 1:]:
+        if skip:
+            skip = False
+            continue
+        if a.startswith("--reload"):
+            dropped = True
+            skip = a != "--reload" and "=" not in a  # --reload-dir X
+            continue
+        out.append(a)
+    return [*cmd[:i + 1], "-m", "debugpy", "--listen", f"127.0.0.1:{dport}", *out], dropped
+
+
+def debug_attach(svc: dict) -> dict:
+    """Configuracion de VS Code para engancharse al servicio en depuracion."""
+    return {"name": f"devws: {svc['name']}", "type": "debugpy", "request": "attach",
+            "connect": {"host": "127.0.0.1", "port": debug_port_of(svc)}}
+
+
 def _start_service(svc: dict, port: int, killed: list,
                    name: str | None = None, wt_dir: Path | None = None,
-                   path: Path | None = None) -> dict:
+                   path: Path | None = None, debug: bool = False,
+                   debugpy: Path | None = None) -> dict:
+    """debug: arranca con debugpy (debugpy: carpeta suya a poner en el PYTHONPATH)."""
     name = name or svc["name"]
     p = path or repo_path(svc["repo"])
     (LOGS_DIR).mkdir(exist_ok=True)
@@ -1305,11 +1400,17 @@ def _start_service(svc: dict, port: int, killed: list,
                                              *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])])
     exclude = {os.getpid()}
     logf_path = log_file_for(name)
-    cmd = [a.replace("{port}", str(port)) for a in svc["cmd"]]
-    # ejecutable relativo al repo (./.venv/bin/python): en macOS/Linux Popen lo
-    # resuelve contra cwd, en Windows contra el cwd de devws; fijarlo al repo
-    if not Path(cmd[0]).is_absolute() and ("/" in cmd[0] or "\\" in cmd[0]):
-        cmd[0] = str(p / cmd[0])
+    cmd = service_cmd(svc, port, p)
+    dport, debug_note = None, ""
+    if debug:
+        i = py_index(cmd)
+        dport = debug_port_of(svc)
+        if debugpy is not None:
+            env["PYTHONPATH"] = os.pathsep.join([str(debugpy), *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])])
+        cmd, no_reload = debug_cmd(cmd, i, dport)
+        debug_note = (f"devws: depuracion: debugpy escucha en 127.0.0.1:{dport}"
+                      f"{' (sin --reload)' if no_reload else ''}; en VS Code, Ejecutar y depurar → "
+                      f"\"devws: {svc['name']}\" (o una configuracion attach a ese puerto)\n")
     for attempt in (1, 2):
         if attempt == 1:
             with open(logf_path, "wb") as f:
@@ -1317,6 +1418,7 @@ def _start_service(svc: dict, port: int, killed: list,
                 if copied:
                     f.write(f"devws: copiado del repo original (lo nombra su .env y git lo ignora): "
                             f"{', '.join(copied)}\n".encode())
+                f.write(debug_note.encode())
         with open(logf_path, "ab") as logf:
             proc = subprocess.Popen(
                 cmd, cwd=p, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
@@ -1333,11 +1435,17 @@ def _start_service(svc: dict, port: int, killed: list,
             entry["wt"] = wt_dir.name
         if libs:
             entry["libs"] = [n for n, _ in libs]
+        if dport:
+            entry["debug_port"] = dport
         with state_tx() as st:
             st["services"][name] = entry
         if wait_port(port, timeout=90, proc=proc):
             extra = f" (matado {len(killed)} proceso(s) previo(s))" if killed else ""
-            return {"ok": True, "msg": f"up en :{port}{extra}", "pid": proc.pid}
+            out = {"ok": True, "msg": f"up en :{port}{extra}", "pid": proc.pid}
+            if dport:
+                out["msg"] += f"; depuracion en :{dport}"
+                out["debug_port"] = dport
+            return out
         if cancel_requested():
             raise JobCancelled()  # el proceso queda en state: el "parar" que sigue lo mata
         tail = log_tail(name)
@@ -1400,6 +1508,10 @@ def service_status(name: str, svc: dict, state: dict, conns: list | None = None)
         out["owner"] = owner.partition("/")[0] if "/" in owner else state.get("active_profile")
     if status == "crashed":
         out["last_line"] = last_log_line(name)
+    if py_index(svc["cmd"]) is not None:  # se puede depurar: su puerto de debugpy
+        out["debug_port"] = debug_port_of(svc)
+        if alive and entry.get("debug_port"):
+            out["debugging"] = True
     if prof:
         out["wt"] = True
         out["profile"] = prof
@@ -2218,8 +2330,8 @@ def api_wt_orphan_remove(dir: str, force: bool = False):
 
 
 @app.post("/api/services/wt/{profile}/{name}/up")
-def api_wt_up(profile: str, name: str, force: bool = False):
-    return api_up(f"{profile}/{name}", force=force)
+def api_wt_up(profile: str, name: str, force: bool = False, debug: bool = False):
+    return api_up(f"{profile}/{name}", force=force, debug=debug)
 
 
 @app.post("/api/services/wt/{profile}/{name}/down")
@@ -2255,6 +2367,20 @@ def wt_down_profile(profile: str) -> list:
 WS_DIR = ROOT / "workspaces"
 
 
+def code_workspace(name: str, dirs: list[str]) -> dict:
+    """Carpetas del espacio y, para depurar, una configuracion attach por cada
+    servicio python suyo (y "todos" si hay varios)."""
+    svcs = [service(s) for s in profile_services(load_profile(name) or {})]
+    confs = [debug_attach(s) for s in svcs if py_index(s["cmd"]) is not None]
+    out = {"folders": [{"path": d} for d in dirs]}
+    if confs:
+        out["launch"] = {"version": "0.2.0", "configurations": confs}
+        if len(confs) > 1:
+            out["launch"]["compounds"] = [{"name": "devws: todos",
+                                           "configurations": [c["name"] for c in confs]}]
+    return out
+
+
 @app.post("/api/worktrees/{name}/open")
 def api_wt_open(name: str):
     w = wt_profiles().get(name)
@@ -2268,7 +2394,7 @@ def api_wt_open(name: str):
         raise HTTPException(500, "comando 'code' no encontrado en PATH")
     ws_file = WS_DIR / f"{name}.code-workspace"
     ws_file.parent.mkdir(parents=True, exist_ok=True)
-    ws_file.write_text(json.dumps({"folders": [{"path": d} for d in dirs]}, indent=2))
+    ws_file.write_text(json.dumps(code_workspace(name, dirs), indent=2))
     subprocess.Popen([code, "--new-window", str(ws_file)], start_new_session=True,
                      stdin=subprocess.DEVNULL)
     return {"ok": True, "opened": str(ws_file), "folders": dirs}
@@ -2923,6 +3049,10 @@ Reglas:
   espacio (local_libs del servicio; va en su PYTHONPATH), aunque el servicio
   corra desde su carpeta original. Un cambio en la libreria se ve al reiniciar
   el servicio. Para usar la version publicada: published_libs.
+- Depurar: devws_debug_service reinicia un servicio python del espacio activo
+  con debugpy (sin --reload) y devuelve la configuracion attach de VS Code. El
+  .code-workspace del espacio ya trae una por servicio ("devws: <servicio>").
+  En devws_status, debug_port en un servicio = esta corriendo en depuracion.
 - Estado de un servicio: up, starting, down, crashed (devws lo arranco y su
   proceso murio: mira su log), other_space (su puerto lo usa el servicio de otro
   espacio, en owner) o external (lo usa algo que no es de devws).
@@ -2990,7 +3120,8 @@ def space_info(name: str) -> dict:
                  for r in prof.get("repos", {}) if r in known},
         "active": state.get("active_profile") == name,
         "published_libs": prof.get("published_libs", []),
-        "services": [{k: st[k] for k in ("name", "port", "status", "local_libs") if st.get(k) or k != "local_libs"}
+        "services": [{**{k: st[k] for k in ("name", "port", "status", "local_libs") if st.get(k) or k != "local_libs"},
+                      **({"debug_port": st["debug_port"]} if st.get("debugging") else {})}
                      for st in (service_status(i, service(i.split("/")[-1]), state, conns) for i in svc_ids)],
     }
 
@@ -3086,6 +3217,22 @@ def devws_create_workspace(name: str, repos: dict[str, str], bases: dict[str, st
     else:
         tool_call(start_job, name, "prepare")
     return {**wait_job_done(name), **space_info(name)}
+
+
+@mcp.tool()
+def devws_debug_service(service: str, space: str | None = None) -> dict:
+    """Reinicia un servicio python con debugpy escuchando en su puerto de
+    depuracion, para engancharse desde VS Code (configuracion en `attach`).
+    space: el espacio (activo) del servicio; sin el, el servicio en su carpeta original.
+    Para volver al modo normal, reinicialo desde la UI o arranca el espacio."""
+    prof = load_profile(space) if space else None
+    if space and prof is None:
+        raise ToolError(f"no existe el espacio {space}")
+    sid = f"{space}/{service}" if prof and prof.get("worktree") else service
+    svc = tool_call(_svc_ctx, sid)[0]
+    tool_call(api_down, sid)
+    r = tool_call(api_up, sid, debug=True)
+    return {**r, "attach": debug_attach(svc)}
 
 
 @mcp.tool()
