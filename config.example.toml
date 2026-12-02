@@ -62,6 +62,10 @@ repo = "api-gateway"
 port = 8001
 cmd = ["./.venv/bin/python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "{port}", "--reload"]
 
+# opcional en cualquier [[services]] python: puerto de debugpy al pulsar "depurar"
+# (por defecto 5678 + su posicion en esta lista: db 5678, search 5679, gateway 5680)
+# debug_port = 5690
+
 [[services]]
 name = "portal"
 repo = "web-portal"

@@ -47,6 +47,21 @@ http.createServer((req, res) => res.end(process.cwd())).listen(port, "127.0.0.1"
 '''
 
 
+# debugpy de mentira: abre el puerto de --listen (como el de verdad) y ejecuta el programa
+FAKE_DEBUGPY = '''import runpy, socket, sys, threading
+args = sys.argv[1:]
+host, port = args[args.index("--listen") + 1].rsplit(":", 1)
+rest = args[args.index("--listen") + 2:]
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((host, int(port)))
+srv.listen()
+threading.Thread(target=lambda: [srv.accept()[0].close() for _ in iter(int, 1)], daemon=True).start()
+sys.argv = rest[1:]
+runpy.run_module(rest[1], run_name="__main__", alter_sys=True)
+'''
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -147,7 +162,7 @@ def ws(tmp_path_factory):
     dws.mkdir()
     shutil.copy(DEVWS / "server.py", dws / "server.py")
     shutil.copytree(DEVWS / "static", dws / "static")
-    ports = {n: free_port() for n in ("web_ui", "api", "worker", "web")}
+    ports = {n: free_port() for n in ("web_ui", "api", "worker", "web", "api_debug")}
     py = json.dumps(sys.executable)
     npm = json.dumps(shutil.which("npm") or "npm")
     (dws / "config.toml").write_text(f"""[meta]
@@ -184,6 +199,7 @@ cmd = [{py}, "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", "{{por
 name = "api"
 repo = "api"
 port = {ports["api"]}
+debug_port = {ports["api_debug"]}
 cmd = [{py}, "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", "{{port}}"]
 
 [[services]]
@@ -196,7 +212,14 @@ cmd = [{npm}, "run", "start", "--", "--port", "{{port}}"]
 name = "lib"
 consumers = ["api"]
 """)
-    env = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+    (root / "_debugpy" / "debugpy").mkdir(parents=True)
+    (root / "_debugpy" / "debugpy" / "__init__.py").write_text("")
+    (root / "_debugpy" / "debugpy" / "__main__.py").write_text(FAKE_DEBUGPY)
+    (root / "_bin").mkdir()  # `code` de mentira: abrir en VS Code solo escribe el .code-workspace
+    (root / "_bin" / "code").write_text("#!/bin/sh\nexit 0\n")
+    (root / "_bin" / "code").chmod(0o755)
+    env = {**os.environ, "DEVWS_DEBUGPY": str(root / "_debugpy"),
+           "PATH": os.pathsep.join([str(root / "_bin"), str(Path(sys.executable).parent), os.environ["PATH"]])}
     log = open(root / "server.log", "ab")
     c = Client(ports["web_ui"])
     server = {}
@@ -1640,3 +1663,55 @@ def test_rutas_ignoradas_del_env_se_copian_al_worktree(ws):
         (api / ".env").write_text(env_orig)
         exclude.write_text("")
         shutil.rmtree(api / "conf")
+
+
+def port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def test_depurar_un_servicio_con_debugpy(ws):
+    """Depurar = arrancar el servicio con debugpy escuchando en su puerto de
+    depuracion; el .code-workspace del espacio trae una configuracion attach
+    por servicio python. Reiniciar sin debug lo deja como estaba."""
+    c, dws, ports = ws["c"], ws["dws"], ws["ports"]
+    dport = ports["api_debug"]
+    assert svc(c, "api")["debug_port"] == dport, "debug_port de su [[services]]"
+    assert "debug_port" not in svc(c, "web"), "npm: no se depura"
+    st, r = c.post("/api/services/web/up?debug=true", ok=False)
+    assert st == 400 and "python" in r["detail"]
+    try:
+        r = c.post("/api/services/api/up?debug=true")
+        assert r["ok"] and r["debug_port"] == dport and f"depuracion en :{dport}" in r["msg"], r
+        assert fetch(ports["api"]) == str(ws["root"] / "api")
+        assert port_open(dport)
+        s = svc(c, "api")
+        assert s["status"] == "up" and s["debugging"]
+        assert f"debugpy escucha en 127.0.0.1:{dport}" in (dws / "logs" / "api.log").read_text()
+        restart(c, "/api/services/api")
+        assert "debugging" not in svc(c, "api")
+        wait_for(lambda: not port_open(dport), 15, "puerto de depuracion libre")
+        # MCP: lo reinicia en depuracion y da la configuracion attach
+        err, info = mcp_tool(c, "devws_debug_service", service="api")
+        assert not err and info["ok"] and info["attach"]["connect"]["port"] == dport, info
+        assert svc(c, "api")["debugging"]
+        err, info = mcp_tool(c, "devws_debug_service", service="web")
+        assert err and "python" in info
+    finally:
+        c.post("/api/services/api/down")
+    # el .code-workspace del espacio: un attach por servicio python y "todos"
+    c.post("/api/profiles", {"name": "dbg", "repos": {"api": "dbg-a"}, "bases": {"api": "main"},
+                             "services": ["worker", "api", "web"], "worktree": True})
+    try:
+        prepare(c, "dbg")
+        c.post("/api/worktrees/dbg/open")
+        launch = json.loads((dws / "workspaces" / "dbg.code-workspace").read_text())["launch"]
+        assert [(x["name"], x["connect"]["port"]) for x in launch["configurations"]] == \
+            [("devws: worker", 5678), ("devws: api", dport)]
+        assert launch["compounds"][0]["configurations"] == ["devws: worker", "devws: api"]
+    finally:
+        c.delete("/api/worktrees/dbg?force=true")
+        c.delete("/api/profiles/dbg")

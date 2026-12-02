@@ -75,6 +75,7 @@ column-gap:12px; font-size:12px; align-items:start; margin-top:4px; }
 .svc-why { color:#ff7b72; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .badge.ro { color:#79c0ff; border-color:#79c0ff66; }
 .badge.lib { color:var(--green); border-color:#3fb95066; }
+.badge.dbg { color:#f0883e; border-color:#f0883e66; }
 .badge.muted { border-style:dashed; }
 .warn-t { color:var(--yellow); }
 .p-others { font-size:12px; margin-top:8px; }
@@ -530,15 +531,24 @@ const acts = [];
 if (v.st === "up") acts.push(`<a href="http://127.0.0.1:${d.port}" target="_blank" class="hint" data-k="o:${k}">abrir</a>`);
 // solo el espacio activo toca sus servicios: desde otra tarjeta pararia el activo
 if (active && !working) {
-if (["up", "starting"].includes(v.st)) acts.push(link("reiniciar", `svcRestart('${id}')`, "r", "lo para y lo vuelve a arrancar"),
+const dbg = v.s && v.s.debugging;
+if (["up", "starting"].includes(v.st)) acts.push(link("reiniciar", `svcRestart('${id}', ${dbg ? "true" : "false"})`, "r", dbg ? "lo para y lo vuelve a arrancar (sigue en depuración)" : "lo para y lo vuelve a arrancar"),
 link("parar", `svcStop('${id}')`, "s", "para solo este servicio", " danger"));
 else if (["down", "crashed"].includes(v.st)) acts.push(link("arrancar", `svcStart('${id}')`, "a", "arranca solo este servicio"));
+if (v.s && v.s.debug_port && ["up", "starting", "down", "crashed"].includes(v.st)) acts.push(dbg
+? link("sin depurar", `svcRestart('${id}', false)`, "nd", "lo reinicia en modo normal (con --reload si lo tiene)")
+: link("depurar", `svcRestart('${id}', true)`, "d", `lo reinicia con debugpy en :${v.s.debug_port} para engancharte desde VS Code (sin --reload)`));
 }
 if (v.st === "crashed") acts.push(link("log", `openLogs('${esc(p.name)}','${id}')`, "l", "ver su log"));
 const why = v.st === "external" ? ` title="otro programa usa el puerto :${d.port}; al arrancar, devws lo para si es de desarrollo"` : "";
 return `<div class="svc"><span class="svc-n">${k} <span class="hint">:${d.port || "?"}</span></span>`
-+ `<span class="badge ${cls}"${why}>${esc(stLabel(v))}</span>${libsHtml(v.s)}${acts.join("")}</div>`
++ `<span class="badge ${cls}"${why}>${esc(stLabel(v))}</span>${dbgHtml(d, v.s)}${libsHtml(v.s)}${acts.join("")}</div>`
 + (v.st === "crashed" && v.s && v.s.last_line ? `<div class="svc-why" title="${esc(v.s.last_line)}">${esc(v.s.last_line)}</div>` : "");
+}
+// corre con debugpy: en VS Code, la configuracion "devws: <servicio>" del .code-workspace
+function dbgHtml(d, s) {
+if (!s || !s.debugging) return "";
+return `<span class="badge dbg" title="debugpy escucha en :${s.debug_port}. En VS Code: Ejecutar y depurar → «devws: ${esc(d.name)}» (viene en el .code-workspace del espacio) o un attach a 127.0.0.1:${s.debug_port}">depurando :${s.debug_port}</span>`;
 }
 // librerias que el servicio importa del codigo del espacio (y si hay que
 // reiniciarlo porque el espacio ya pide otra cosa)
@@ -916,11 +926,12 @@ kick();
 }
 // sin force: con force, api_up para los servicios de otro espacio. La UI solo
 // ofrece estas acciones en el espacio activo, asi que no hace falta
-async function svcRestart(id) {
+// debug: lo vuelve a arrancar con debugpy (depurar) o sin el
+async function svcRestart(id, debug = false) {
 try {
 await post(svcUrl(id, "down"));
 kick();
-const r = await post(svcUrl(id, "up"));
+const r = await post(svcUrl(id, "up") + (debug ? "?debug=true" : ""));
 toast(`${id}: ${r.msg || r.warn || "ok"}`, !r.ok || !!r.warn);
 } catch (e) { toast(e.message, true); }
 kick();

@@ -99,6 +99,16 @@ node/npm y uv en el PATH. Todo cambio va con su test.
   carpeta original de un repo cuyo servicio arranca un espacio (no esta en el
   espacio, o es in-place): igual, al arrancar (sello `worktrees/<repo>.deps`);
   si fallan se avisa y se arranca igual.
+- Depurar (servicios python): `up?debug=true` (UI: "depurar"; MCP:
+  devws_debug_service) arranca el servicio con `python -m debugpy --listen
+  127.0.0.1:<debug_port> ...` en lugar de `python ...`, sin `--reload` (el
+  recargador lanza el servidor en otro proceso). Puerto: `debug_port` en su
+  `[[services]]` o 5678 + su posicion en la config. debugpy: `DEVWS_DEBUGPY`, el
+  del python del servicio si lo tiene, o el que trae la extension Python Debugger
+  de VS Code (`~/.vscode/extensions/ms-python.debugpy-*/bundled/libs`, va en el
+  PYTHONPATH; no se toca el venv). El `.code-workspace` del espacio trae una
+  configuracion attach por servicio python ("devws: <servicio>") y "devws: todos".
+  En `/api/state`: `debug_port` (se puede depurar) y `debugging` (corre asi).
 - Todo proceso hijo lleva stdin=/dev/null, y el servidor rellena los fd 0/1/2
   que le falten al arrancar (si no, Python muere con "Bad file descriptor").
 - `git fetch --prune` solo al hacer checkout, crear worktree, "Comprobar con
@@ -138,6 +148,8 @@ node/npm y uv en el PATH. Todo cambio va con su test.
 
 - Fallback de psutil cuando `net_connections` da AccessDenied (escaneo por proceso).
 - Matar por arbol de procesos en lugar de killpg.
+- Depurar: la ruta de la extension de VS Code y engancharse con F5 (los tests
+  usan un debugpy de mentira).
 - Limpieza: `du -sk` y `git merge-tree --write-tree` (git >= 2.38; si no, no se
   sabe si una rama con commits propios esta mergeada).
 
