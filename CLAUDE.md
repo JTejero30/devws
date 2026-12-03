@@ -90,6 +90,10 @@ node/npm y uv en el PATH. Todo cambio va con su test.
   En `/api/state` cada servicio da `local_libs` (las que tenia al arrancar si
   corre) y `libs_stale` si el espacio ya pide otras (hay que reiniciarlo). Limite:
   las dependencias nuevas de la libreria no se instalan. npm: no aplica.
+  Si el consumidor pide una version de la libreria aun sin publicar (`uv sync`
+  y `--offline` no resuelven), se instala lo de su `uv.lock` sin ella
+  (`uv sync --frozen --no-install-package <lib>`), se avisa y no se deja sello
+  (el siguiente arranque vuelve a intentarlo entero). Sin `uv.lock`, falla.
 - `.env` de un servicio en worktree: se usa el del repo original. Las rutas
   relativas que nombra (p. ej. `CONFIG_PATH=infra/environments/local`) y que git
   ignora se copian del original al worktree al arrancar si faltan (nunca se

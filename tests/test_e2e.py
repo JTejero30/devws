@@ -19,6 +19,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -1610,6 +1611,51 @@ def test_libreria_del_espacio_en_local_para_sus_consumidores(ws):
         wait_job(c, "libloc")
         c.delete("/api/worktrees/libloc?force=true")
         c.delete("/api/profiles/libloc")
+
+
+def fake_wheel(d: Path, name: str, version: str) -> None:
+    d.mkdir(parents=True, exist_ok=True)
+    info = f"{name}-{version}.dist-info"
+    with zipfile.ZipFile(d / f"{name}-{version}-py3-none-any.whl", "w") as z:
+        z.writestr(f"{name}/__init__.py", "")
+        z.writestr(f"{info}/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        z.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        z.writestr(f"{info}/RECORD", "")
+
+
+def test_consumidor_pide_version_sin_publicar_de_la_libreria_del_espacio(ws):
+    """El consumidor (en el espacio) pide una version de la libreria que solo
+    existe en el espacio: uv sync no resuelve, pero se instala lo de su uv.lock
+    sin la libreria y el servicio arranca usandola desde el espacio."""
+    c, root, dws, port = ws["c"], ws["root"], ws["dws"], ws["ports"]["api"]
+    fake_wheel(root / "_wheels", "lib", "0.1")  # lo "publicado"
+    prof = {"name": "libver", "repos": {"lib": "libver-a", "api": "libver-a"},
+            "bases": {"lib": "main", "api": "main"}, "services": ["api"], "worktree": True}
+    c.post("/api/profiles", prof)
+    api_wt, lib_wt = dws / "worktrees" / "libver__api", dws / "worktrees" / "libver__lib"
+    try:
+        prepare(c, "libver")
+        pyproject = lambda req: (
+            f'[project]\nname = "api"\nversion = "0"\nrequires-python = ">=3.12"\n'
+            f'dependencies = ["{req}"]\n\n[tool.uv]\npackage = false\nno-index = true\n'
+            f'find-links = [{json.dumps(str(root / "_wheels"))}]\n')
+        (api_wt / "pyproject.toml").write_text(pyproject("lib>=0.1"))
+        install(c, "libver")  # crea su uv.lock con lib 0.1
+        assert (api_wt / "uv.lock").exists()
+        (api_wt / "pyproject.toml").write_text(pyproject("lib>=0.2"))
+        (lib_wt / "libmod.py").write_text('VALUE = "sin publicar"\n')
+        c.post("/api/profiles/libver/start")
+        wait_job(c, "libver")
+        lines = c.get("/api/logs/libver--actividad")["lines"]
+        assert any("uv sync --frozen sin lib" in l for l in lines), lines[-20:]
+        assert any("AVISO api:" in l and "uv.lock" in l for l in lines), lines[-20:]
+        assert fetch(port, "/lib") == "sin publicar"
+        assert not (dws / "worktrees" / "libver__api.deps").exists(), "sin sello: se reintenta entero"
+    finally:
+        c.post("/api/profiles/libver/stop")
+        wait_job(c, "libver")
+        c.delete("/api/worktrees/libver?force=true")
+        c.delete("/api/profiles/libver")
 
 
 def test_libreria_en_local_en_espacio_in_place(ws):

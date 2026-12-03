@@ -1063,18 +1063,32 @@ def local_libs(sid: str, state: dict | None = None) -> list[tuple[str, Path]]:
         prof = load_profile(prof_name)
         if prof is None:
             return []
+    return [(n, d / "src" if (d / "src").is_dir() else d) for n, d in space_libs(prof_name, prof, svc["repo"])]
+
+
+def space_libs(prof_name: str, prof: dict, consumer: str) -> list[tuple[str, Path]]:
+    """Librerias python del espacio (no en solo lectura ni publicadas) de las que
+    el repo `consumer` es consumidor: (nombre, carpeta de su codigo)."""
     off = set(prof.get("readonly", [])) | set(prof.get("published_libs", []))
     kinds = {r["name"]: r.get("kind", "python") for r in repos()}
     out = []
     for lib in CONFIG.get("libraries", []):
         n = lib["name"]
-        if (svc["repo"] not in lib.get("consumers", []) or n not in prof.get("repos", {})
+        if (consumer not in lib.get("consumers", []) or n not in prof.get("repos", {})
                 or n in off or kinds.get(n) != "python"):
             continue
         d = wt_dir_for(prof_name, n) if prof.get("worktree") else repo_path(n)
         if d.is_dir():
-            out.append((n, d / "src" if (d / "src").is_dir() else d))
+            out.append((n, d))
     return out
+
+
+def dist_name(name: str, d: Path) -> str:
+    """Nombre del paquete de una libreria (el de su pyproject.toml; si no, el del repo)."""
+    try:
+        return tomllib.loads((d / "pyproject.toml").read_text())["project"]["name"]
+    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError):
+        return name
 
 
 def readonly_ref(p: Path, name: str, branch: str) -> str:
@@ -1933,6 +1947,21 @@ def deps_install(job: Job, rname: str, d: Path) -> None:
         # registry de paquetes caido: reintentar con la cache local (wheels de otros repos)
         job.step(f"{rname}: uv sync --offline")
         rc = job.run(["uv", "sync", "--offline"], d, 900)
+        prof = load_profile(job.profile)
+        libs = space_libs(job.profile, prof, rname) if rc != 0 and prof else []
+        if libs:
+            # pide una version de una libreria del espacio que aun no esta publicada:
+            # lo del uv.lock sin esa libreria, que el servicio usa desde el espacio
+            # (PYTHONPATH). Sin sello: al siguiente arranque se vuelve a intentar entero
+            names = [dist_name(n, p) for n, p in libs]
+            job.step(f"{rname}: uv sync --frozen sin {', '.join(names)} (se usa la del espacio)")
+            extra = [a for n in names for a in ("--no-install-package", n)]
+            if job.run(["uv", "sync", "--frozen", *extra], d, 900) == 0:
+                job.step(f"AVISO {rname}: sus dependencias no se resuelven contra el indice "
+                         f"(¿pide una version de {', '.join(names)} sin publicar?); instalado lo "
+                         f"de su uv.lock y {', '.join(names)} desde el espacio")
+                deps_stamp_file(rname, d).unlink(missing_ok=True)
+                return
     if rc != 0:
         raise RuntimeError(f"{rname}: fallo la instalacion de dependencias (codigo {rc})")
     # despues de instalar: uv sync / npm install pueden crear o tocar el lockfile
