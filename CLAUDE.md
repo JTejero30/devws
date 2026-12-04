@@ -83,13 +83,23 @@ node/npm y uv en el PATH. Todo cambio va con su test.
   devws_stop_environment y devws_update_environments.
 - Librerias en local: si una `[[libraries]]` python esta en el espacio (no en
   solo lectura), sus consumidores la usan desde el codigo del espacio (su
-  worktree, o la carpeta original en in-place; `src/` si la tiene): devws la pone
-  delante en el PYTHONPATH del servicio al arrancarlo, aunque el servicio corra
-  desde su carpeta original. No se toca ningun venv: no hay nada que desmontar.
+  worktree, o la carpeta original en in-place; `src/` si la tiene), sin pedirla
+  al indice:
+  - Al arrancar, devws la pone delante en el PYTHONPATH del servicio, aunque el
+    servicio corra desde su carpeta original (asi se depura su codigo).
+  - Al instalar las dependencias del consumidor (con el `uv sync` por defecto y
+    con `uv.lock`): `uv sync --frozen --no-install-package <lib>` (lo del lock
+    sin re-resolver, asi vale aunque pida una version aun sin publicar; no se
+    toca el `uv.lock`) y luego `uv pip install -e <lib>` en su `.venv`, con las
+    dependencias nuevas de la libreria. Si el editable falla, se avisa y queda
+    el PYTHONPATH. El sello incluye que librerias van en local y su
+    `pyproject.toml`: al quitarla del espacio (o pasarla a `published_libs`) se
+    reinstala con el `uv sync` normal y vuelve la publicada. Sin `uv.lock`, el
+    `uv sync` normal.
   `published_libs = [...]` en el perfil = usar la version publicada (la del venv).
   En `/api/state` cada servicio da `local_libs` (las que tenia al arrancar si
-  corre) y `libs_stale` si el espacio ya pide otras (hay que reiniciarlo). Limite:
-  las dependencias nuevas de la libreria no se instalan. npm: no aplica.
+  corre) y `libs_stale` si el espacio ya pide otras (hay que reiniciarlo). npm:
+  no aplica.
 - `.env` de un servicio en worktree: se usa el del repo original. Las rutas
   relativas que nombra (p. ej. `CONFIG_PATH=infra/environments/local`) y que git
   ignora se copian del original al worktree al arrancar si faltan (nunca se
