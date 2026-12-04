@@ -610,7 +610,7 @@ const sy = ((wtState[p.name] || {}).sync || {})[r];
 if (w && sy && sy.merging) notes.push(`merge de ${esc(sy.dest)} a medias: resuelve los conflictos en worktrees/${esc(p.name)}__${esc(r)} y haz commit, o `
 + `<button class="link sm" data-k="abort:${esc(r)}" onclick="abortMerge('${esc(p.name)}','${esc(r)}')" ${working ? "disabled" : ""}>abortar el merge</button>`);
 else if (w && sy && sy.behind && w.branch === want) br += ` <span class="warn-t" title="commits de origin/${esc(sy.dest)} que tu rama aún no tiene (con lo ya traído de origin; «Comprobar con origin» lo refresca)">· ${esc(sy.dest)}: ${sy.behind} commit${sy.behind === 1 ? "" : "s"} nuevo${sy.behind === 1 ? "" : "s"}</span>`
-+ (working || busyJob() ? "" : ` <button class="link sm" data-k="sync:${esc(r)}" onclick="syncProfile('${esc(p.name)}','${esc(r)}')" title="merge de origin/${esc(sy.dest)} en ${esc(want)} (trae primero lo último de origin). Necesita el worktree sin cambios sin commitear. No hace push.">traer</button>`);
++ (working || busyJob() ? "" : ` <button class="link sm" data-k="sync:${esc(r)}" onclick="syncProfile('${esc(p.name)}','${esc(r)}')" title="merge de origin/${esc(sy.dest)} en ${esc(want)} (trae primero lo último de origin). Si tienes cambios sin commitear, los guarda y los vuelve a aplicar después. No hace push.">traer</button>`);
 }
 if (w && w.dirty) notes.push(`${w.dirty} fichero${w.dirty === 1 ? "" : "s"} sin commitear en worktrees/${esc(p.name)}__${esc(r)}`
 + (w.branch !== want && !ro.includes(r) ? ": no podrá cambiar de rama hasta que hagas commit o stash" : ""));
@@ -921,7 +921,7 @@ optimistic(name, "sync");
 kick();
 }
 async function abortMerge(name, repo) {
-if (!confirm(`¿Abortar el merge a medias en ${repo}? Se pierde lo que hayas resuelto de los conflictos y la rama vuelve a como estaba antes de traer.`)) return;
+if (!confirm(`¿Abortar el merge a medias en ${repo}? Se pierde lo que hayas resuelto de los conflictos; la rama vuelve a como estaba antes de traer, con tus cambios sin commitear.`)) return;
 try { await post(`/api/profiles/${enc(name)}/sync/abort?repo=${enc(repo)}`); } catch (e) { return toast(e.message, true); }
 toast(`${repo}: merge abortado`);
 kick();

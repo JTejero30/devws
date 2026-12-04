@@ -1831,8 +1831,8 @@ def sync_info(c: Client, prof: str, repo: str) -> dict:
 
 def test_traer_lo_nuevo_del_destino_a_la_rama_del_espacio(ws, tmp_path):
     """Otros mergean en el destino (la base: main); el espacio lo trae con merge a
-    su rama, reinicia lo que corre y lo usa. Con cambios sin commitear no se
-    toca; con conflictos queda a medias y se puede abortar."""
+    su rama, reinicia lo que corre y lo usa. Lo que haya sin commitear se guarda
+    y se vuelve a aplicar; con conflictos queda a medias y se puede abortar."""
     c, root, dws = ws["c"], ws["root"], ws["dws"]
     prof = {"name": "trae", "repos": {"api": "trae-a", "worker": "feat-a"}, "bases": {"api": "main"},
             "readonly": ["worker"], "services": ["api"], "worktree": True}
@@ -1851,18 +1851,19 @@ def test_traer_lo_nuevo_del_destino_a_la_rama_del_espacio(ws, tmp_path):
         wait_job(c, "__origin")
         assert sync_info(c, "trae", "api")["behind"] == 1
 
-        # con cambios sin commitear: no se toca
+        # con cambios sin commitear (sin terminar): se guardan y vuelven
         (wt / "mio.txt").write_text("a medias\n")
-        c.post("/api/profiles/trae/sync?repo=api")
-        j = wait_job(c, "trae", "error")
-        assert "sin commitear" in j["error"]
-        sh(wt, "git", "checkout", "--", "mio.txt")
-
+        (wt / "suelto.txt").write_text("sin versionar\n")
         push_to(root, tmp_path, "api", "main", {"otro.txt": "mas\n"}, "otro mas")  # sin fetch: lo trae
         c.post("/api/profiles/trae/sync")
         wait_job(c, "trae")
         assert (wt / "nuevo.txt").read_text() == "de otro\n" and (wt / "otro.txt").exists()
-        assert (wt / "mio.txt").exists(), "merge: se conserva lo propio"
+        assert (wt / "mio.txt").read_text() == "a medias\n", "lo sin commitear sigue ahi"
+        assert (wt / "suelto.txt").exists()
+        assert sh(wt, "git", "stash", "list") == "", "no deja nada en el stash"
+        assert any("tus 2 ficheros sin commitear" in l for l in c.get("/api/logs/trae--actividad")["lines"])
+        sh(wt, "git", "checkout", "--", "mio.txt")
+        (wt / "suelto.txt").unlink()
         assert sh(wt, "git", "branch", "--show-current").strip() == "trae-a"
         assert sh(wt, "git", "log", "-1", "--format=%s").startswith("Merge")
         assert sync_info(c, "trae", "api")["behind"] == 0
@@ -1874,13 +1875,27 @@ def test_traer_lo_nuevo_del_destino_a_la_rama_del_espacio(ws, tmp_path):
         wait_job(c, "trae")
         assert any("ya tiene todo lo de main" in l for l in c.get("/api/logs/trae--actividad")["lines"])
 
-        # conflicto: queda a medias, se avisa y se puede abortar
+        # lo sin commitear choca con lo traido: el merge se hace y queda en el stash
+        (wt / "otro.txt").write_text("mi version a medias\n")
+        push_to(root, tmp_path, "api", "main", {"otro.txt": "la suya\n"}, "cambia otro")
+        c.post("/api/profiles/trae/sync?repo=api")
+        j = wait_job(c, "trae", "error")
+        assert "chocan con lo nuevo en otro.txt" in j["error"] and "copia sigue en el stash" in j["error"], j
+        assert sync_info(c, "trae", "api") == {"dest": "main", "behind": 0, "merging": False}
+        assert "mi version a medias" in (wt / "otro.txt").read_text(), "con marcas de conflicto"
+        assert sh(wt, "git", "stash", "list").count("\n") == 1
+        sh(wt, "git", "reset", "-q", "--hard")
+        sh(wt, "git", "stash", "drop", "-q")
+
+        # conflicto: queda a medias, se avisa y se puede abortar (vuelve lo sin commitear)
         (wt / "nuevo.txt").write_text("lo mio\n")
         sh(wt, "git", "commit", "-q", "-am", "cambio mio")
         push_to(root, tmp_path, "api", "main", {"nuevo.txt": "lo suyo\n"}, "cambio suyo")
+        (wt / "mio.txt").write_text("a medias otra vez\n")
         c.post("/api/profiles/trae/sync?repo=api")
         j = wait_job(c, "trae", "error")
         assert "conflictos" in j["error"] and "nuevo.txt" in j["error"], j
+        assert "vuelven al acabar o abortar" in j["error"], j
         assert sync_info(c, "trae", "api")["merging"] is True
         c.post("/api/profiles/trae/sync?repo=api")
         assert "merge a medias" in wait_job(c, "trae", "error")["error"]
@@ -1888,6 +1903,8 @@ def test_traer_lo_nuevo_del_destino_a_la_rama_del_espacio(ws, tmp_path):
         assert not err, info
         assert info["sync"]["api"]["merging"] is False
         assert (wt / "nuevo.txt").read_text() == "lo mio\n"
+        assert (wt / "mio.txt").read_text() == "a medias otra vez\n", "abortar devuelve lo sin commitear"
+        sh(wt, "git", "checkout", "--", "mio.txt")
         st, _ = c.post("/api/profiles/trae/sync/abort?repo=api", ok=False)
         assert st == 409
         st, _ = c.post("/api/profiles/trae/sync?repo=worker", ok=False)

@@ -105,10 +105,13 @@ node/npm y uv en el PATH. Todo cambio va con su test.
   de" para una rama que ya existe) o la rama por defecto de origin. `/api/state`
   da por worktree `sync`: por repo `dest`, `behind` (commits de origin/<dest>
   que no tiene, con lo ya traido; sin fetch) y `merging` (merge a medias).
-  `/api/profiles/{name}/sync[?repo=]` (trabajo `sync`): por repo exige su rama
-  y el worktree sin cambios, `git fetch origin <dest>` y `git merge --no-edit
-  origin/<dest>`; nunca rebase ni push. Con conflictos queda a medias y se avisa;
-  `/sync/abort?repo=` hace `git merge --abort`. Despues reinicia los servicios
+  `/api/profiles/{name}/sync[?repo=]` (trabajo `sync`): por repo exige su rama,
+  `git fetch origin <dest>` y `git merge --no-edit --autostash origin/<dest>`
+  (lo sin commitear se guarda y se vuelve a aplicar); nunca rebase ni push. Con
+  conflictos queda a medias y se avisa (lo guardado vuelve al hacer commit o al
+  abortar); `/sync/abort?repo=` hace `git merge --abort`. Si lo guardado choca
+  con lo traido al volver a aplicarlo, queda con marcas de conflicto (y una
+  copia en el stash) y se avisa. Despues reinicia los servicios
   del espacio que corren y usan lo traido (su repo o una libreria en local),
   instalando antes sus dependencias si cambiaron. MCP: devws_update_branch,
   devws_abort_merge y `sync` en cada espacio de devws_status.
@@ -172,6 +175,7 @@ node/npm y uv en el PATH. Todo cambio va con su test.
 - Matar por arbol de procesos en lugar de killpg.
 - Depurar: la ruta de la extension de VS Code y engancharse con F5 (los tests
   usan un debugpy de mentira).
+- Traer: `git merge --autostash` (git >= 2.27).
 - Limpieza: `du -sk` y `git merge-tree --write-tree` (git >= 2.38; si no, no se
   sabe si una rama con commits propios esta mergeada).
 
