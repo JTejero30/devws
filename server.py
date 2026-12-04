@@ -1604,6 +1604,7 @@ def api_state():
     wts = wt_profiles()
     for prof, w in wts.items():
         w["pending"] = wt_pending(prof)
+        w["sync"] = sync_status(prof, load_profile(prof) or {})
     conns = tcp_conns()
     return {"services": [service_status(i, service(i.split("/")[-1]), state, conns)
                          for i in service_ids(state, wts)],
@@ -2155,7 +2156,7 @@ def job_stop(job: Job, prof: dict) -> None:
             st["active_profile"] = None
 
 
-def run_job(profile: str, action: str, append: bool = False) -> None:
+def run_job(profile: str, action: str, append: bool = False, arg: str | None = None) -> None:
     global _stop_after
     job = Job(profile, action, append)
     prof = load_profile(profile) or {}
@@ -2167,6 +2168,8 @@ def run_job(profile: str, action: str, append: bool = False) -> None:
             errors = job_fetch(job)
         elif action == "update_envs":
             errors = job_update_envs(job)
+        elif action == "sync":
+            errors = job_sync(job, prof, arg)
         else:
             errors = job_start(job, prof, services_too=(action == "start"))
     except JobCancelled:
@@ -2187,10 +2190,10 @@ def run_job(profile: str, action: str, append: bool = False) -> None:
             _launch_job(nxt, "stop", append=True)
 
 
-def _launch_job(profile: str, action: str, append: bool = False) -> None:
+def _launch_job(profile: str, action: str, append: bool = False, arg: str | None = None) -> None:
     global _job_thread
     _job_cancel.clear()
-    _job_thread = threading.Thread(target=run_job, args=(profile, action, append), daemon=True)
+    _job_thread = threading.Thread(target=run_job, args=(profile, action, append, arg), daemon=True)
     _job_thread.start()
 
 
@@ -2199,14 +2202,14 @@ def _busy_job() -> tuple[str, dict] | None:
                  if j.get("status") == "running"), None)
 
 
-def start_job(profile: str, action: str) -> None:
+def start_job(profile: str, action: str, arg: str | None = None) -> None:
     with _job_lock:
         busy = _busy_job()
         if busy:
             raise HTTPException(409, f"espera: {job_who(busy[0])} todavia esta trabajando")
         _set_job(profile, action=action, status="running",
                  step="parando…" if action == "stop" else "empezando…")
-        _launch_job(profile, action)
+        _launch_job(profile, action, arg=arg)
 
 
 def request_stop(profile: str) -> None:
@@ -2291,6 +2294,45 @@ def api_profile_install(name: str):
     if not _profile_or_404(name).get("worktree"):
         raise HTTPException(400, f"{name} no es un perfil worktree")
     start_job(name, "install")
+    return {"ok": True}
+
+
+def own_repos(prof: dict) -> list[str]:
+    """Repos de un espacio worktree con rama propia (no en solo lectura)."""
+    ro = set(prof.get("readonly", []))
+    return [r for r in prof.get("repos", {}) if r not in ro]
+
+
+@app.post("/api/profiles/{name}/sync")
+def api_profile_sync(name: str, repo: str | None = None):
+    """Traer: merge en las ramas del espacio (o solo en la de `repo`) de lo nuevo
+    de su destino en origin (su base, p. ej. desa, o la rama por defecto).
+    Reinicia los servicios afectados que esten corriendo."""
+    prof = _profile_or_404(name)
+    if not prof.get("worktree") or prof.get("env_branch"):
+        raise HTTPException(400, f"{name} no es un espacio con worktrees propios")
+    if repo is not None and repo not in own_repos(prof):
+        raise HTTPException(400, f"{repo}: no tiene rama propia en {name}")
+    if not own_repos(prof):
+        raise HTTPException(400, f"{name}: no tiene repos con rama propia (todos en solo lectura)")
+    start_job(name, "sync", repo)
+    return {"ok": True}
+
+
+@app.post("/api/profiles/{name}/sync/abort")
+def api_profile_sync_abort(name: str, repo: str):
+    """Aborta el merge a medias (con conflictos) del worktree de `repo`."""
+    prof = _profile_or_404(name)
+    d = wt_dir_for(name, repo)
+    if repo not in prof.get("repos", {}) or not d.is_dir():
+        raise HTTPException(404, f"{repo}: no tiene worktree en {name}")
+    with _job_lock:
+        busy = _busy_job()
+        if busy and busy[0] == name:
+            raise HTTPException(409, f"espera: {name} todavia esta trabajando")
+        if not merging(d):
+            raise HTTPException(409, f"{repo}: no hay ningun merge a medias")
+        git(d, "merge", "--abort")
     return {"ok": True}
 
 
@@ -2530,6 +2572,130 @@ def job_fetch(job: Job) -> list[str]:
             git(repo_path(r["name"]), "fetch", "--prune", "--quiet", timeout=120, cancellable=True)
         except (RuntimeError, HTTPException) as e:
             errors.append(f"{r['name']}: {e.detail if isinstance(e, HTTPException) else e}")
+    return errors
+
+
+def merging(d: Path) -> bool:
+    """Hay un merge a medias (con conflictos sin resolver o sin su commit)."""
+    return subprocess.run(["git", "-C", str(d), "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                          capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
+
+
+def sync_dest(p: Path, prof: dict, r: str) -> str | None:
+    """Rama de la que se trae lo nuevo (y en la que se integrara): la base del
+    perfil para ese repo o, si no tiene, la rama por defecto de origin."""
+    return prof.get("bases", {}).get(r) or default_branch(p)
+
+
+def sync_status(profile: str, prof: dict) -> dict:
+    """Por repo con rama propia y worktree: dest, behind (commits de su destino
+    que aun no tiene, con lo ya traido de origin: sin fetch) y merging."""
+    out = {}
+    for r in own_repos(prof) if prof.get("worktree") and not prof.get("env_branch") else []:
+        d = wt_dir_for(profile, r)
+        if not d.is_dir():
+            continue
+        try:
+            p = repo_path(r)
+            dest = sync_dest(p, prof, r)
+            ref = dest_ref(p, dest)
+            out[r] = {"dest": dest, "behind": rev_count(d, f"HEAD..{ref}") if ref else None,
+                      "merging": merging(d)}
+        except (RuntimeError, HTTPException):
+            continue
+    return out
+
+
+def job_sync(job: Job, prof: dict, only: str | None) -> list[str]:
+    """Traer: merge de lo nuevo del destino en cada rama propia del espacio (o
+    solo en la de `only`). Lo que no se puede (cambios sin commitear, conflictos)
+    se dice y se sigue con el resto. Luego reinicia lo afectado que corra."""
+    errors, changed = [], []
+    for r in [only] if only else own_repos(prof):
+        try:
+            if sync_repo(job, prof, r):
+                changed.append(r)
+        except RuntimeError as e:
+            job.step(f"AVISO {e}")
+            errors.append(str(e))
+    if changed:
+        errors += sync_restart(job, prof, changed)
+    return errors
+
+
+def sync_repo(job: Job, prof: dict, r: str) -> bool:
+    """Merge de origin/<destino> en el worktree de `r`. True si trajo algo."""
+    d, want, p = wt_dir_for(job.profile, r), prof["repos"][r], repo_path(r)
+    if not d.is_dir():
+        raise RuntimeError(f"{r}: el worktree aun no existe (se crea al arrancar)")
+    if merging(d):
+        raise RuntimeError(f"{r}: tiene un merge a medias: resuelve los conflictos y haz commit, o abortalo")
+    cur = git(d, "branch", "--show-current").strip()
+    if cur != want:
+        raise RuntimeError(f"{r}: el worktree esta en {cur or 'detached'}, no en {want}")
+    dirty = wt_dirty(d)
+    if dirty:
+        raise RuntimeError(f"{r}: {dirty} fichero{'s' if dirty != 1 else ''} sin commitear: "
+                           "haz commit o stash antes de traer")
+    dest = sync_dest(p, prof, r)
+    if not dest:
+        raise RuntimeError(f"{r}: no se sabe de que rama traer (sin base ni rama por defecto en origin)")
+    job.step(f"{r}: trayendo {dest} de origin")
+    try:
+        git(d, "fetch", "--quiet", "origin", dest, timeout=120, cancellable=True)
+    except RuntimeError as e:
+        if not _ref_exists(p, f"refs/heads/{dest}"):
+            raise RuntimeError(f"{r}: no se pudo traer {dest}: {e}")
+        job.step(f"AVISO {r}: no se pudo traer {dest} de origin ({e}); se usa la rama local")
+    ref = dest_ref(p, dest)
+    n = rev_count(d, f"HEAD..{ref}")
+    if n == 0:
+        job.step(f"{r}: ya tiene todo lo de {dest}")
+        return False
+    src = ref.removeprefix("refs/remotes/").removeprefix("refs/heads/")
+    job.step(f"{r}: merge de {src} en {want} ({n} commit{'s' if n != 1 else ''})")
+    rc = job.run(["git", "merge", "--no-edit", src], d, 300)
+    if rc != 0:
+        if merging(d):
+            files = git(d, "diff", "--name-only", "--diff-filter=U").split()
+            raise RuntimeError(f"{r}: conflictos al traer {dest} en {len(files)} fichero"
+                               f"{'s' if len(files) != 1 else ''} ({', '.join(files[:3])}"
+                               f"{', …' if len(files) > 3 else ''}): resuelvelos en "
+                               f"worktrees/{job.profile}__{r} y haz commit, o aborta el merge")
+        raise RuntimeError(f"{r}: fallo el merge de {dest} (codigo {rc}); mira la actividad")
+    return True
+
+
+def sync_restart(job: Job, prof: dict, changed: list[str]) -> list[str]:
+    """Reinicia los servicios del espacio que corren y usan lo que ha cambiado
+    (su repo o una libreria en local), con sus dependencias si cambiaron sus
+    ficheros. Los que no corren lo cogen al arrancar."""
+    state, errors, installed = load_state(), [], {}
+    for s in profile_services(prof):
+        sid = f"{job.profile}/{s}"
+        e = state["services"].get(sid)
+        if not (e and pid_alive(e["pid"])):
+            continue
+        svc, _, _, d, _ = _svc_ctx(sid)
+        r = svc["repo"]
+        if r not in changed and not {n for n, _ in local_libs(sid, state)} & set(changed):
+            continue
+        if r not in installed:
+            installed[r] = True
+            libs = install_libs(job, r)
+            if deps_needed(r, d, libs):
+                try:
+                    deps_install(job, r, d, libs)
+                except RuntimeError as ex:
+                    installed[r] = False
+                    errors.append(str(ex))
+        if not installed[r]:
+            continue
+        job.step(f"reiniciando {s}")
+        api_down(sid)
+        res = api_up(sid, force=True, debug=bool(e.get("debug_port")))
+        if not res.get("ok") or res.get("warn"):
+            errors.append(f"{s}: {res.get('warn') or res.get('msg')}")
     return errors
 
 
@@ -3115,6 +3281,10 @@ Reglas:
   libreria al indice (va editable desde el espacio), asi que vale aunque pidan
   una version aun sin publicar. Un cambio en la libreria se ve al reiniciar
   el servicio. Para usar la version publicada: published_libs.
+- Traer (devws_update_branch): para ir al dia con lo que mergean otros en el
+  destino de una rama (su base, p. ej. desa), merge de origin/<destino> en el
+  worktree; nunca rebase ni push. Antes, commit o stash de lo que haya. Con
+  conflictos queda a medias: se resuelven y commit, o devws_abort_merge.
 - Depurar: devws_debug_service reinicia un servicio python del espacio activo
   con debugpy (sin --reload) y devuelve la configuracion attach de VS Code. El
   .code-workspace del espacio ya trae una por servicio ("devws: <servicio>").
@@ -3186,6 +3356,7 @@ def space_info(name: str) -> dict:
                  for r in prof.get("repos", {}) if r in known},
         "active": state.get("active_profile") == name,
         "published_libs": prof.get("published_libs", []),
+        "sync": sync_status(name, prof),
         "services": [{**{k: st[k] for k in ("name", "port", "status", "local_libs") if st.get(k) or k != "local_libs"},
                       **({"debug_port": st["debug_port"]} if st.get("debugging") else {})}
                      for st in (service_status(i, service(i.split("/")[-1]), state, conns) for i in svc_ids)],
@@ -3307,6 +3478,25 @@ def devws_install_deps(name: str) -> dict:
     cambiaron) sin arrancar servicios: para pasar tests o linters en ellos."""
     tool_call(api_profile_install, name)
     return {**wait_job_done(name), **space_info(name)}
+
+
+@mcp.tool()
+def devws_update_branch(name: str, repo: str | None = None) -> dict:
+    """Traer: merge en las ramas del espacio (o solo en la de `repo`) de lo nuevo
+    de su destino en origin (su base, p. ej. desa; si no, la rama por defecto).
+    Por repo, en `sync` de devws_status: dest, behind (commits que le faltan) y
+    merging. Exige el worktree sin cambios sin commitear. Con conflictos el merge
+    queda a medias en el worktree: resolverlos y hacer commit, o
+    devws_abort_merge. Reinicia los servicios afectados que corran. No hace push."""
+    tool_call(api_profile_sync, name, repo=repo)
+    return {**wait_job_done(name), **space_info(name)}
+
+
+@mcp.tool()
+def devws_abort_merge(name: str, repo: str) -> dict:
+    """Aborta el merge a medias (con conflictos) que dejo traer en un repo del espacio."""
+    tool_call(api_profile_sync_abort, name, repo)
+    return space_info(name)
 
 
 @mcp.tool()
