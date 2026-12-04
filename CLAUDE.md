@@ -102,7 +102,9 @@ node/npm y uv en el PATH. Todo cambio va con su test.
   no aplica.
 - Traer (ir al dia con el destino, p. ej. desa): el destino de cada rama propia
   de un espacio worktree es su base (`bases` del perfil; en el formulario, "trae
-  de" para una rama que ya existe) o la rama por defecto de origin. `/api/state`
+  de" para una rama que ya existe) o la de integracion: la primera de
+  `INTEGRATION_BRANCHES` (desa, develop) que este en origin, si no la rama por
+  defecto (`integration_branch`; tambien protegida en Limpieza). `/api/state`
   da por worktree `sync`: por repo `dest`, `behind` (commits de origin/<dest>
   que no tiene, con lo ya traido; sin fetch) y `merging` (merge a medias).
   `/api/profiles/{name}/sync[?repo=]` (trabajo `sync`): por repo exige su rama,
@@ -155,7 +157,7 @@ node/npm y uv en el PATH. Todo cambio va con su test.
 - Limpieza (`/api/cleanup`): por espacio, ultimo uso (`used` en state, reflog y
   ficheros con cambios de sus worktrees, `created_at`), tamaño (du en segundo
   plano) y estado de cada rama: nunca subida, commits sin subir, stash, sin
-  mergear, mergeada en su destino (base del perfil o rama por defecto; con
+  mergear, mergeada en su destino (base del perfil o `integration_branch`; con
   `git merge-tree`, vale para merge, squash y rebase) o borrada en origin.
   Veredicto: borrable (solo si su rama ya esta mergeada y no se pierde nada;
   las de sus otros repos, mergeadas o sin commits propios), revisar (`STALE_DAYS`
