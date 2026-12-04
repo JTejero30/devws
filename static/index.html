@@ -126,6 +126,16 @@ width:min(960px, 92vw); height:min(700px, 85vh); display:flex; flex-direction:co
 .log-tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px; }
 .log-tabs button.active { background:#1f6feb; border-color:#1f6feb; }
 .log-tabs button.muted { opacity:.5; }
+.log-tab { display:inline-flex; align-items:center; border:1px solid var(--border); border-radius:6px; background:#21262d; }
+.log-tab:hover { border-color:var(--accent); }
+.log-tab label { display:flex; align-items:center; padding:0 0 0 8px; cursor:pointer; }
+.log-tab input { margin:0; cursor:pointer; accent-color:#58a6ff; }
+.log-tab button { border:none; background:none; padding-left:6px; }
+.log-tab.on { background:#1f6feb; border-color:#1f6feb; }
+.log-tab.on input { accent-color:#fff; }
+.log-tab.muted { opacity:.5; }
+.log-tab.on.muted { opacity:.75; }
+.log-tabs .hint { align-self:center; margin-left:auto; color:var(--dim); font-size:12px; }
 .term { position:relative; flex:1; display:flex; flex-direction:column; min-height:0; min-width:0;
 background:#010409; border:1px solid var(--border); border-radius:6px; overflow:hidden; outline:none; }
 .term:focus-within { border-color:#1f6feb; }
@@ -1711,7 +1721,20 @@ else if (k.length === 1) { e.preventDefault(); this.type(k); }
 destroy() { this.dead = true; this.el.remove(); }
 }
 
-let modalTimer = null, modalSvc = null, modalServices = [], terms = [];
+// modalSvc: el log que se ve solo, o "__all" para ver varios a la vez (los de
+// logSel, en el orden de la config). La ultima vista de cada espacio se recuerda.
+let modalTimer = null, modalSvc = null, modalServices = [], terms = [], logSel = [], modalProfile = null;
+const logViewKey = () => `devws.logView.${modalProfile}`;
+function saveLogView() {
+try { localStorage.setItem(logViewKey(), JSON.stringify(modalSvc === "__all" ? logSel : [modalSvc])); } catch {}
+}
+function savedLogView() {
+try {
+const ids = JSON.parse(localStorage.getItem(logViewKey()) || "[]");
+return Array.isArray(ids) ? ids.filter(i => modalServices.includes(i)) : [];
+} catch { return []; }
+}
+const logSvcIds = () => modalServices.filter(i => !i.endsWith("--actividad"));
 
 function openLogs(profileName, tab) {
 const p = profiles[profileName];
@@ -1720,7 +1743,10 @@ const act = `${profileName}--actividad`;
 modalServices = p ? [act, ...profSvcs(p).map(n => svcId(p, n))] : [act];
 $("#logModal").style.display = "flex";
 $("#logModalTitle").textContent = `Logs · ${p ? profileName : JOB_LABEL[profileName]}`;
-selectLogTab(tab === "actividad" ? act : (tab || modalServices[1] || act));
+modalProfile = profileName;
+if (tab) return selectLogTab(tab === "actividad" ? act : tab);
+const last = savedLogView();
+showLogs(last.length ? last : [modalServices[1] || act]);
 }
 
 function stopTerms() {
@@ -1749,19 +1775,73 @@ function updateAllCount() {
 const q = $("#allQ").value, n = terms.reduce((a, t) => a + t.marks.length, 0);
 $("#allCount").textContent = q ? `${n} coincidencia${n === 1 ? "" : "s"}` : "";
 }
+// Pestañas: clic = ese log solo; la casilla (o Ctrl/⌘/Mayús+clic) lo añade o
+// lo quita de la vista, para ver varios a la vez; "todos" los pone todos.
+function shownLogs() { return modalSvc === "__all" ? logSel : (modalSvc && !modalSvc.endsWith("--actividad") ? [modalSvc] : []); }
 function renderLogTabs() {
+const shown = shownLogs(), ids = logSvcIds();
+const multi = ids.length > 1;
+const allOn = multi && ids.every(i => shown.includes(i));
 $("#logTabs").innerHTML = modalServices.map(id => {
-const isAct = id.endsWith("--actividad");
 const s = services.find(x => x.id === id);
-const cls = [modalSvc === id ? "active" : "", isAct || (s && ["up", "starting"].includes(s.status)) ? "" : "muted"].join(" ");
-const label = isAct ? "actividad" : (s ? s.name : id.split("/").pop());
-return `<button class="${cls}" onclick="selectLogTab('${esc(id)}')">${esc(label)}${s ? " · :" + s.port : ""}</button>`;
-}).join("") + `<button class="${modalSvc === "__all" ? "active" : ""}" onclick="selectLogTab('__all')">todos</button>`;
+if (id.endsWith("--actividad")) return `<button class="${modalSvc === id ? "active" : ""}" onclick="selectLogTab('${esc(id)}')">actividad</button>`;
+const on = shown.includes(id), alone = on && shown.length === 1;
+const cls = ["log-tab", on ? "on" : "", s && ["up", "starting"].includes(s.status) ? "" : "muted"].join(" ");
+const label = esc(s ? s.name : id.split("/").pop()) + (s ? " · :" + s.port : "");
+const chk = multi ? `<label title="${on ? (alone ? "es el único que se ve" : "quitar de la vista") : "añadir a la vista (ver varios a la vez)"}"><input type="checkbox" aria-label="ver ${esc(s ? s.name : id)} junto a otros" ${on ? "checked" : ""} ${alone ? "disabled" : ""} onchange="toggleLogSvc('${esc(id)}')"></label>` : "";
+return `<span class="${cls}">${chk}<button onclick="logTabClick(event,'${esc(id)}')" title="${multi ? "clic: solo este · Ctrl/⌘+clic: añadir o quitar" : ""}">${label}</button></span>`;
+}).join("")
++ (multi ? `<button class="${allOn ? "active" : ""}" onclick="showLogs(logSvcIds())" title="ver todos los servicios a la vez">todos</button>` : "")
++ (multi ? `<span class="hint">marca varios para verlos a la vez</span>` : "");
+}
+function logTabClick(e, id) {
+if (e.ctrlKey || e.metaKey || e.shiftKey) { e.preventDefault(); return toggleLogSvc(id); }
+selectLogTab(id);
+}
+function toggleLogSvc(id) {
+const cur = shownLogs();
+const next = cur.includes(id) ? cur.filter(i => i !== id) : [...cur, id];
+if (!next.length) return renderLogTabs(); // siempre queda al menos uno a la vista
+showLogs(next);
+}
+// Ver esos servicios: uno solo en grande, varios en rejilla. Si ya se ven en
+// rejilla, solo se añaden o quitan los que cambian (los demas conservan su
+// scroll, lo buscado y lo que ya tenian).
+function showLogs(ids) {
+ids = modalServices.filter(i => ids.includes(i));
+if (!ids.length) return;
+if (ids.length === 1) return selectLogTab(ids[0]);
+if (modalSvc !== "__all") { logSel = ids; return selectLogTab("__all"); }
+logSel = ids;
+const grid = $("#allGrid"), q = $("#allQ").value, flt = $("#allFlt").checked;
+terms = terms.filter(t => ids.includes(t.id) || (t.destroy(), false));
+for (const sid of ids) {
+if (terms.some(t => t.id === sid)) continue;
+const t = gridTerm(sid);
+t.q = q.toLowerCase(); t.filter = flt;
+terms.push(t);
+t.poll();
+}
+terms.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+terms.forEach(t => grid.appendChild(t.el));
+updateAllCount();
+refreshAllHeads();
+renderLogTabs();
+saveLogView();
+}
+function gridTerm(sid) {
+return new Term($("#allGrid"), sid, {
+compact: true, onMatches: updateAllCount,
+head: `<div class="ph">${esc(svcInfo(sid).name)} <span class="port"></span>
+<span class="st"></span><button title="abrir solo" onclick="selectLogTab('${esc(sid)}')">⤢</button><button title="quitar de la vista" onclick="toggleLogSvc('${esc(sid)}')">✕</button></div>`,
+});
 }
 function selectLogTab(id) {
+if (id === "__all" && logSel.length < 2) logSel = logSvcIds();
 modalSvc = id;
 stopTerms();
 renderLogTabs();
+saveLogView();
 const all = id === "__all";
 $("#logModal").classList.toggle("full", all);
 $("#termHost").style.display = all ? "none" : "flex";
@@ -1769,11 +1849,7 @@ $("#allWrap").style.display = all ? "flex" : "none";
 if (all) {
 $("#allQ").value = ""; $("#allFlt").checked = false; updateAllCount();
 $("#allGrid").innerHTML = "";
-terms = modalServices.filter(i => !i.endsWith("--actividad")).map(sid => new Term($("#allGrid"), sid, {
-compact: true, onMatches: updateAllCount,
-head: `<div class="ph">${esc(svcInfo(sid).name)} <span class="port"></span>
-<span class="st"></span><button title="abrir solo" onclick="selectLogTab('${esc(sid)}')">⤢</button></div>`,
-}));
+terms = logSel.map(gridTerm);
 refreshAllHeads();
 } else {
 terms = [new Term($("#termHost"), id)];
@@ -1783,7 +1859,7 @@ startTerms();
 }
 function closeLogs() {
 stopTerms();
-modalSvc = null;
+modalSvc = null; logSel = [];
 $("#logModal").classList.remove("full");
 $("#logModal").style.display = "none";
 }
