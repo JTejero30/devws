@@ -1920,3 +1920,32 @@ def test_traer_lo_nuevo_del_destino_a_la_rama_del_espacio(ws, tmp_path):
         wait_job(c, "trae")
         c.delete("/api/worktrees/trae?force=true")
         c.delete("/api/profiles/trae")
+
+
+def test_destino_por_defecto_es_la_rama_de_integracion(ws, tmp_path):
+    """Sin base en el perfil, el destino de una rama es desa (o develop) si esta
+    en origin, antes que la rama por defecto: de ahi se trae y ahi se mira si
+    ya esta mergeada."""
+    c, root, dws = ws["c"], ws["root"], ws["dws"]
+    c.post("/api/profiles", {"name": "integ", "repos": {"lib": "feat-a"}, "services": [], "worktree": True})
+    lib = root / "lib"
+    try:
+        prepare(c, "integ")
+        assert sync_info(c, "integ", "lib")["dest"] == "main", "sin desa: la rama por defecto"
+        d = tmp_path / "clon-lib"
+        sh(tmp_path, "git", "clone", "-q", str(root / "_remotes" / "lib.git"), str(d))
+        sh(d, "git", "-c", "user.email=o@d", "-c", "user.name=o", "commit", "-q", "--allow-empty", "-m", "en desa")
+        sh(d, "git", "push", "-q", "origin", "HEAD:desa")
+        sh(lib, "git", "fetch", "-q", "origin")
+        info = sync_info(c, "integ", "lib")
+        assert info["dest"] == "desa" and info["behind"] == 1, info
+        space = c.get("/api/cleanup")["spaces"]["integ"]
+        assert space["repos"][0]["health"]["dest"] == "desa"
+        c.post("/api/profiles/integ/sync")
+        wait_job(c, "integ")
+        assert sync_info(c, "integ", "lib")["behind"] == 0
+    finally:
+        c.delete("/api/worktrees/integ?force=true")
+        c.delete("/api/profiles/integ")
+        sh(lib, "git", "push", "-q", "origin", "--delete", "desa")
+        sh(lib, "git", "fetch", "-q", "--prune", "origin")

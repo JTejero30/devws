@@ -349,6 +349,8 @@ clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = "none", er
 
 // ---------------------------------------------------------------- estado
 let repos = [], services = [], wtState = {}, jobs = {}, activeProfile = null;
+// tarjetas con los detalles abiertos (se recuerda entre recargas)
+const detailsOpen = new Set(JSON.parse(localStorage.getItem("devws.details") || "[]"));
 let envState = {};  // entorno -> {branch, repos: {repo: {branch, behind, missing, dirty}}, fetched_at}
 const isEnv = p => !!(p && p.env_branch);
 let profiles = {};  // nombre -> perfil (toml)
@@ -574,16 +576,20 @@ const s = $("#profilesList").querySelector(`[data-p="${CSS.escape(prof)}"] [data
 if (s) s.focus();
 }
 // de donde cogen sus consumidores una libreria del espacio
-function libWhere(p, r) {
+function libWhere(p, r, full = true) {
 const ri = repoOf(r), cons = (ri.consumers || []).join(", ");
 if (!(r in (p.repos || {})) || ri.kind !== "python" || !cons) return "";
-if ((p.readonly || []).includes(r) || (p.published_libs || []).includes(r)) return ` · ${esc(cons)} usan la publicada`;
-return ` · ${esc(cons)} la usan en local`;
+const pub = (p.readonly || []).includes(r) || (p.published_libs || []).includes(r);
+if (!full) return `<span title="la usan ${esc(cons)}"> · ${pub ? "publicada" : "en local"}</span>`;
+return pub ? ` · ${esc(cons)} usan la publicada` : ` · ${esc(cons)} la usan en local`;
 }
 function repoRows(p, active, working) {
 const wt = p.worktree === true, pr = p.repos || {}, bases = p.bases || {}, ro = p.readonly || [];
 const pending = new Set((wtState[p.name] || {}).pending || []);
 const psv = profSvcs(p);
+// por defecto solo lo que hace falta para trabajar o pide hacer algo; con
+// "detalles", tambien el estado de cada rama, cambios sin commitear, etc.
+const full = detailsOpen.has(p.name);
 // primero los repos con servicios, en orden de arranque; luego los del perfil sin servicios
 const order = [];
 for (const n of psv) { const r = svcDef(n).repo; if (r && !order.includes(r)) order.push(r); }
@@ -597,23 +603,25 @@ if (wt && inProf) {
 const w = (ri.worktrees || {})[p.name];
 if (ro.includes(r)) {
 where = '<span class="badge ro" title="worktree en lo último de la rama sin abrirla: otros espacios pueden usarla a la vez. No hagas commits ahí.">solo lectura</span>';
-br = code(want) + (!w ? ' <span class="hint">· se crea al arrancar</span>'
-: pending.has(r) ? ` <span class="warn-t">· se actualiza al ${again}arrancar</span>` : ' <span class="hint">· al día</span>');
+br = code(want) + (w && pending.has(r) ? ` <span class="warn-t">· se actualiza al ${again}arrancar</span>`
+: !full ? "" : !w ? ' <span class="hint">· se crea al arrancar</span>' : ' <span class="hint">· al día</span>');
 } else {
 where = '<span class="badge wt" title="carpeta propia del espacio: tus repos no se tocan">worktree</span>';
 const isNew = bases[r] && !(ri.branches || []).includes(want);
-const h = repoHealth(p.name, r);
-if (!w) br = code(want) + (h && h.branch === want ? healthHtml(h) : ` <span class="hint">· se crea al arrancar${isNew ? ` desde ${esc(bases[r])}` : ""}</span>`);
+const h = full && repoHealth(p.name, r);
+if (!w) br = code(want) + (h && h.branch === want ? healthHtml(h) : full ? ` <span class="hint">· se crea al arrancar${isNew ? ` desde ${esc(bases[r])}` : ""}</span>` : "");
 else if (w.branch !== want) { br = `${code(w.branch || "sin rama")} → ${code(want)}`; notes.push(`pasará a ${esc(want)} al ${again}arrancar`); }
 else br = code(want) + (h && h.branch === want ? healthHtml(h) : "");
 const sy = ((wtState[p.name] || {}).sync || {})[r];
 if (w && sy && sy.merging) notes.push(`merge de ${esc(sy.dest)} a medias: resuelve los conflictos en worktrees/${esc(p.name)}__${esc(r)} y haz commit, o `
 + `<button class="link sm" data-k="abort:${esc(r)}" onclick="abortMerge('${esc(p.name)}','${esc(r)}')" ${working ? "disabled" : ""}>abortar el merge</button>`);
-else if (w && sy && sy.behind && w.branch === want) br += ` <span class="warn-t" title="commits de origin/${esc(sy.dest)} que tu rama aún no tiene (con lo ya traído de origin; «Comprobar con origin» lo refresca)">· ${esc(sy.dest)}: ${sy.behind} commit${sy.behind === 1 ? "" : "s"} nuevo${sy.behind === 1 ? "" : "s"}</span>`
+else if (w && sy && sy.behind && w.branch === want) br += ` <span class="warn-t" title="commits de origin/${esc(sy.dest)} que tu rama aún no tiene (con lo ya traído de origin; «Comprobar con origin» lo refresca)">· ${esc(sy.dest)}: ${sy.behind} nuevo${sy.behind === 1 ? "" : "s"}</span>`
 + (working || busyJob() ? "" : ` <button class="link sm" data-k="sync:${esc(r)}" onclick="syncProfile('${esc(p.name)}','${esc(r)}')" title="merge de origin/${esc(sy.dest)} en ${esc(want)} (trae primero lo último de origin). Si tienes cambios sin commitear, los guarda y los vuelve a aplicar después. No hace push.">traer</button>`);
 }
-if (w && w.dirty) notes.push(`${w.dirty} fichero${w.dirty === 1 ? "" : "s"} sin commitear en worktrees/${esc(p.name)}__${esc(r)}`
-+ (w.branch !== want && !ro.includes(r) ? ": no podrá cambiar de rama hasta que hagas commit o stash" : ""));
+// cambios sin commitear: solo si impiden algo (el cambio de rama al arrancar)
+const blocks = w && w.branch !== want && !ro.includes(r);
+if (w && w.dirty && (blocks || full)) notes.push(`${w.dirty} fichero${w.dirty === 1 ? "" : "s"} sin commitear en worktrees/${esc(p.name)}__${esc(r)}`
++ (blocks ? ": no podrá cambiar de rama hasta que hagas commit o stash" : ""));
 } else {
 where = `<span class="badge" title="corre desde ${esc(r)} tal cual está en tu carpeta">original</span>`;
 const cur = ri.current;
@@ -621,19 +629,19 @@ if (inProf && cur !== want) {
 br = `${code(cur || "sin rama")} → ${code(want)}`;
 notes.push(`checkout a ${esc(want)} al ${again}arrancar` + (ri.dirty ? ": fallará, la carpeta tiene cambios sin commitear" : ""));
 } else if (branchEdit === `${p.name}|${r}`) br = origBranchSelect(r);
-else br = code(cur || "sin rama") + (inProf && !wt ? (h => h && h.branch === want ? healthHtml(h) : "")(repoHealth(p.name, r)) : "")
-+ (ri.dirty ? ' <span class="hint">· cambios sin commitear</span>' : "")
+else br = code(cur || "sin rama") + (full && inProf && !wt ? (h => h && h.branch === want ? healthHtml(h) : "")(repoHealth(p.name, r)) : "")
++ (full && ri.dirty ? ' <span class="hint">· cambios sin commitear</span>' : "")
 + (wt && !working ? ` <button class="link sm" data-k="chg:${esc(r)}" onclick="editOrigBranch('${esc(p.name)}','${esc(r)}')" title="cambia la rama de la carpeta original de ${esc(r)} (checkout)">cambiar</button>` : "");
 }
 const svcs = psv.filter(n => svcDef(n).repo === r);
 const cell = svcs.length ? svcs.map(n => svcHtml(p, n, active, working)).join("")
-: `<span class="hint">${ri.startup === "library" ? "librería" + libWhere(p, r) : ri.startup ? "no arranca en este espacio" : ri.name ? "sin arranque configurado" : ""}</span>`;
+: `<span class="hint">${ri.startup === "library" ? "librería" + libWhere(p, r, full) : ri.startup ? "no arranca en este espacio" : ri.name ? "sin arranque configurado" : ""}</span>`;
 return `<div class="td repo">${esc(r)}</div><div class="td">${where}</div><div class="td">${br}</div><div class="td">${cell}</div>`
 + (notes.length ? `<div class="note">⚠ ${notes.join(" · ")}</div>` : "");
 }).join("");
 const others = repos.filter(x => !x.error && !order.includes(x.name));
 return `<div class="p-table"><div class="th">Repo</div><div class="th">Dónde</div><div class="th">Rama</div><div class="th">Servicios</div>${rows}</div>`
-+ (others.length ? `<div class="p-others hint">${wt ? "Fuera del espacio y sin servicios aquí" : "No se tocan"}: ${others.map(x => `${esc(x.name)} <code>${esc(x.current || "sin rama")}</code>`).join(" · ")}</div>` : "");
++ (others.length && full ? `<div class="p-others hint">${wt ? "Fuera del espacio y sin servicios aquí" : "No se tocan"}: ${others.map(x => `${esc(x.name)} <code>${esc(x.current || "sin rama")}</code>`).join(" · ")}</div>` : "");
 }
 
 // zona de estado de una tarjeta: lo que esta haciendo, o como acabo lo ultimo (con su hora)
@@ -679,8 +687,8 @@ const stale = quiet && cl.idle_days != null && cleanup && cl.idle_days >= cleanu
 const clBadges = !quiet ? "" : (cl.verdict === "borrable" ? `<span class="badge up" title="${esc(cl.reasons.join("\n"))}">se puede borrar</span>`
 : cl.verdict === "revisar" ? `<span class="badge warn" title="${esc(cl.reasons.join("\n"))}">revisar</span>` : "")
 + (stale ? ` <span class="badge warn" title="último uso: ${esc(fmtDate(cl.last_used))}">sin uso · ${cl.idle_days} días</span>` : "");
-if (quiet && !lines.length && cl.verdict === "borrable") lines.push(["ok", `Ya sobra: ${esc(cl.reasons.join(" · "))}`]);
-if (quiet && !lines.length && cl.verdict === "revisar")
+if (quiet && !lines.length && detailsOpen.has(p.name) && cl.verdict === "borrable") lines.push(["ok", `Ya sobra: ${esc(cl.reasons.join(" · "))}`]);
+if (quiet && !lines.length && detailsOpen.has(p.name) && cl.verdict === "revisar")
 lines.push(["warn", `Sin uso desde hace ${cl.idle_days} días y sin mergear: ${esc(cl.reasons.filter(x => !x.startsWith("sin uso")).join(" · ")) || "nada que mergear"}`]);
 
 // acciones; las que ahora no se pueden usar dicen por que
@@ -715,6 +723,7 @@ actions: `${primary}
 <button class="link" data-k="logs" onclick="openLogs('${nm}')">logs</button>
 ${edit}
 ${wtBtns}
+<button class="link" data-k="details" onclick="toggleDetails('${nm}')" aria-expanded="${detailsOpen.has(p.name)}" title="${detailsOpen.has(p.name) ? "vuelve a la vista corta" : "estado de cada rama (subida, sin mergear…), cambios sin commitear y repos de fuera del espacio"}">${detailsOpen.has(p.name) ? "menos" : "detalles"}</button>
 <span style="flex:1"></span>
 ${del}`,
 };
@@ -914,6 +923,11 @@ try { await post(`/api/profiles/${enc(name)}/start?force=true`); } catch (e2) { 
 }
 optimistic(name, "start");
 kick();
+}
+function toggleDetails(name) {
+detailsOpen.has(name) ? detailsOpen.delete(name) : detailsOpen.add(name);
+localStorage.setItem("devws.details", JSON.stringify([...detailsOpen]));
+renderProfiles();
 }
 async function syncProfile(name, repo) {
 try { await post(`/api/profiles/${enc(name)}/sync` + (repo ? `?repo=${enc(repo)}` : "")); } catch (e) { return toast(e.message, true); }
@@ -1156,7 +1170,7 @@ ${branches.map(b => `<option value="${esc(b)}" data-b="${esc(b)}" ${b === cur ? 
 title="Para repos en los que no vas a desarrollar (p. ej. un servicio en desa): el worktree se queda en lo último de la rama sin abrirla, así otros espacios pueden usar la misma rama a la vez. No hagas commits ahí.">
 <input type="checkbox" data-pfro="${esc(r.name)}" ${readonly.includes(r.name) ? "checked" : ""} onchange="pfRefresh(this.closest('.row'))"> solo lectura</label>
 <label class="pf-dest" style="display:none;width:auto;gap:4px;align-items:center"
-title="Rama de la que «traer» lo nuevo (merge) y en la que se mira si ya está mergeada, p. ej. desa. Por defecto, la rama por defecto de origin.">
+title="Rama de la que «traer» lo nuevo (merge) y en la que se mira si ya está mergeada, p. ej. desa. Por defecto: desa o develop si están en origin; si no, la rama por defecto de origin.">
 <span class="hint">trae de</span>
 <select data-pfdest="${esc(r.name)}" aria-label="rama de la que trae ${esc(r.name)}">
 <option value="">por defecto</option>${branches.map(b => `<option value="${esc(b)}" ${!isNew && b === bases[r.name] ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></label>
