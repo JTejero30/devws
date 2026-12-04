@@ -360,7 +360,7 @@ const JOB_LABEL = { [FETCH_JOB]: "Comprobar con origin", [ENVS_JOB]: "Actualizar
 const busyJob = () => Object.entries(jobs).find(([, j]) => j.status === "running");
 const busyWhy = ([n, j]) => n === FETCH_JOB ? "Espera: se está comprobando con origin"
 : n === ENVS_JOB ? "Espera: se están actualizando los entornos"
-: `Espera: ${n} está ${({ start: "arrancando", stop: "parando", prepare: "preparando sus worktrees", install: "instalando dependencias" })[j.action] || "trabajando"}`;
+: `Espera: ${n} está ${({ start: "arrancando", stop: "parando", prepare: "preparando sus worktrees", install: "instalando dependencias", sync: "trayendo lo nuevo a sus ramas" })[j.action] || "trabajando"}`;
 const spaceClean = name => cleanup && cleanup.spaces[name];
 const repoHealth = (name, r) => { const s = spaceClean(name), e = s && s.repos.find(x => x.repo === r); return e && e.health; };
 const healthHtml = h => h.tags.map(([lvl, t]) => ` <span class="${lvl === "ok" ? "ok-t" : lvl === "warn" ? "warn-t" : "hint"}">· ${esc(t)}</span>`).join("");
@@ -606,6 +606,11 @@ const h = repoHealth(p.name, r);
 if (!w) br = code(want) + (h && h.branch === want ? healthHtml(h) : ` <span class="hint">· se crea al arrancar${isNew ? ` desde ${esc(bases[r])}` : ""}</span>`);
 else if (w.branch !== want) { br = `${code(w.branch || "sin rama")} → ${code(want)}`; notes.push(`pasará a ${esc(want)} al ${again}arrancar`); }
 else br = code(want) + (h && h.branch === want ? healthHtml(h) : "");
+const sy = ((wtState[p.name] || {}).sync || {})[r];
+if (w && sy && sy.merging) notes.push(`merge de ${esc(sy.dest)} a medias: resuelve los conflictos en worktrees/${esc(p.name)}__${esc(r)} y haz commit, o `
++ `<button class="link sm" data-k="abort:${esc(r)}" onclick="abortMerge('${esc(p.name)}','${esc(r)}')" ${working ? "disabled" : ""}>abortar el merge</button>`);
+else if (w && sy && sy.behind && w.branch === want) br += ` <span class="warn-t" title="commits de origin/${esc(sy.dest)} que tu rama aún no tiene (con lo ya traído de origin; «Comprobar con origin» lo refresca)">· ${esc(sy.dest)}: ${sy.behind} commit${sy.behind === 1 ? "" : "s"} nuevo${sy.behind === 1 ? "" : "s"}</span>`
++ (working || busyJob() ? "" : ` <button class="link sm" data-k="sync:${esc(r)}" onclick="syncProfile('${esc(p.name)}','${esc(r)}')" title="merge de origin/${esc(sy.dest)} en ${esc(want)} (trae primero lo último de origin). Necesita el worktree sin cambios sin commitear. No hace push.">traer</button>`);
 }
 if (w && w.dirty) notes.push(`${w.dirty} fichero${w.dirty === 1 ? "" : "s"} sin commitear en worktrees/${esc(p.name)}__${esc(r)}`
 + (w.branch !== want && !ro.includes(r) ? ": no podrá cambiar de rama hasta que hagas commit o stash" : ""));
@@ -637,13 +642,13 @@ const nm = esc(p.name), job = jobs[p.name], psv = profSvcs(p), lines = [];
 const act = `<a href="#" data-k="act" onclick="openLogs('${nm}','actividad');return false">ver actividad</a>`;
 const when = job && job.finished ? ` (${esc(job.finished)})` : "";
 if (job && job.status === "running") lines.push(["busy", `${esc(job.step || "trabajando…")}${elapsed(p.name)} ${act}`]);
-else if (job && job.status === "cancelled") lines.push(["warn", `${({ prepare: "Preparación cortada", install: "Instalación cortada" })[job.action] || "Arranque cortado"} al pulsar Parar${when}. ${act}`]);
+else if (job && job.status === "cancelled") lines.push(["warn", `${({ prepare: "Preparación cortada", install: "Instalación cortada", sync: "Traer cortado" })[job.action] || "Arranque cortado"} al pulsar Parar${when}. ${act}`]);
 else if (job && job.status === "error" && !dismissed.has(dismissKey(p.name, job))) {
 // un error de arranque ya resuelto (todo arriba) no se sigue enseñando
 const allUp = psv.length && psv.every(n => svcView(p, n).st === "up");
 if (!(job.action === "start" && allUp)) {
 const what = running && job.action === "start" ? "Arrancado con problemas"
-: ({ stop: "Error al parar", prepare: "Error al preparar", install: "Error al instalar dependencias" })[job.action] || "Error al arrancar";
+: ({ stop: "Error al parar", prepare: "Error al preparar", install: "Error al instalar dependencias", sync: "No se pudo traer todo" })[job.action] || "Error al arrancar";
 lines.push([running ? "warn" : "err", `${what}${when}: ${esc(job.error)} ${act}`
 + ` <button class="link x" data-k="dismiss" onclick="dismissJob('${nm}')" title="ocultar este aviso" aria-label="ocultar este aviso">×</button>`]);
 }
@@ -694,7 +699,11 @@ const rmwt = working ? offBtn("link", "borrar worktrees", "rmwt", wait)
 const del = working ? offBtn("link danger", "eliminar", "del", wait)
 : running ? offBtn("link danger", "eliminar", "del", "Para el espacio antes de eliminarlo")
 : `<button class="link danger" data-k="del" onclick="deleteProfile('${nm}')">eliminar</button>`;
-const wtBtns = wt && wts ? `<button class="link" data-k="vscode" onclick="wtOpen('${nm}')" title="abre en VS Code las carpetas de este espacio">VS Code</button>${rmwt}` : "";
+const syncs = Object.values((wts || {}).sync || {}), behind = syncs.filter(x => x.behind && !x.merging);
+const syncBtn = !wt || !behind.length ? ""
+: working || busy ? offBtn("link", "traer lo nuevo", "syncall", working ? wait : busyWhy(busy))
+: `<button class="link" data-k="syncall" onclick="syncProfile('${nm}')" title="merge en cada rama propia del espacio de lo nuevo de su destino (${esc([...new Set(behind.map(x => x.dest))].join(", "))}); reinicia lo que corra y lo use. No hace push.">traer lo nuevo</button>`;
+const wtBtns = syncBtn + (wt && wts ? `<button class="link" data-k="vscode" onclick="wtOpen('${nm}')" title="abre en VS Code las carpetas de este espacio">VS Code</button>${rmwt}` : "");
 
 return {
 cls: working ? "busy" : problems ? "warnb" : running ? "running" : "",
@@ -904,6 +913,17 @@ if (!confirm(`${e.message}.\n\n¿Continuar?`)) return;
 try { await post(`/api/profiles/${enc(name)}/start?force=true`); } catch (e2) { return toast(e2.message, true); }
 }
 optimistic(name, "start");
+kick();
+}
+async function syncProfile(name, repo) {
+try { await post(`/api/profiles/${enc(name)}/sync` + (repo ? `?repo=${enc(repo)}` : "")); } catch (e) { return toast(e.message, true); }
+optimistic(name, "sync");
+kick();
+}
+async function abortMerge(name, repo) {
+if (!confirm(`¿Abortar el merge a medias en ${repo}? Se pierde lo que hayas resuelto de los conflictos y la rama vuelve a como estaba antes de traer.`)) return;
+try { await post(`/api/profiles/${enc(name)}/sync/abort?repo=${enc(repo)}`); } catch (e) { return toast(e.message, true); }
+toast(`${repo}: merge abortado`);
 kick();
 }
 async function stopProfile(name) {
@@ -1135,6 +1155,11 @@ ${branches.map(b => `<option value="${esc(b)}" data-b="${esc(b)}" ${b === cur ? 
 <label class="pf-ro" style="display:${cur && !isNew ? "inline-flex" : "none"};width:auto;gap:4px;align-items:center"
 title="Para repos en los que no vas a desarrollar (p. ej. un servicio en desa): el worktree se queda en lo último de la rama sin abrirla, así otros espacios pueden usar la misma rama a la vez. No hagas commits ahí.">
 <input type="checkbox" data-pfro="${esc(r.name)}" ${readonly.includes(r.name) ? "checked" : ""} onchange="pfRefresh(this.closest('.row'))"> solo lectura</label>
+<label class="pf-dest" style="display:none;width:auto;gap:4px;align-items:center"
+title="Rama de la que «traer» lo nuevo (merge) y en la que se mira si ya está mergeada, p. ej. desa. Por defecto, la rama por defecto de origin.">
+<span class="hint">trae de</span>
+<select data-pfdest="${esc(r.name)}" aria-label="rama de la que trae ${esc(r.name)}">
+<option value="">por defecto</option>${branches.map(b => `<option value="${esc(b)}" ${!isNew && b === bases[r.name] ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></label>
 ${r.kind === "python" && (r.consumers || []).length ? `<label class="pf-lib" style="display:none;width:auto;gap:4px;align-items:center"
 title="En local: los servicios que usan la librería importan el código de este espacio en vez de la versión publicada instalada en su venv. Cambias la librería, reinicias el servicio y lo ves. Publicada: la de su venv, como siempre.">
 <span class="hint">${esc(r.consumers.join(", "))} la usa${r.consumers.length > 1 ? "n" : ""}</span>
@@ -1165,6 +1190,7 @@ o.textContent = o.dataset.b + (w ? ` · abierta en ${w}` : "");
 }
 row.querySelector(".pf-new").style.display = val === "__new" ? "flex" : "none";
 row.querySelector(".pf-ro").style.display = wt && val && val !== "__new" ? "inline-flex" : "none";
+row.querySelector(".pf-dest").style.display = wt && val && val !== "__new" && !ro.checked ? "inline-flex" : "none";
 const lib = row.querySelector(".pf-lib");
 if (lib) lib.style.display = val && !(wt && val !== "__new" && ro.checked) ? "inline-flex" : "none";
 const want = val === "__new" ? row.querySelector("[data-pfnew]").value.trim() : val;
@@ -1226,6 +1252,7 @@ function closeProfileForm() { $("#profileForm").style.display = "none"; editingP
 function formPayload() {
 const name = $("#pfName").value.trim() || (editingProfile || "");
 const repos = {}, bases = {}, readonly = [], published_libs = [];
+const worktree = document.querySelector("input[name=pfMode]:checked").value === "wt";
 document.querySelectorAll("[data-pfrepo]").forEach(sel => {
 const r = sel.dataset.pfrepo;
 if (sel.value === "__new") {
@@ -1234,12 +1261,12 @@ if (b) { repos[r] = b; bases[r] = document.querySelector(`[data-pfbase="${r}"]`)
 } else if (sel.value) {
 repos[r] = sel.value;
 if (document.querySelector(`[data-pfro="${r}"]`).checked) readonly.push(r);
+else if (worktree && document.querySelector(`[data-pfdest="${r}"]`).value) bases[r] = document.querySelector(`[data-pfdest="${r}"]`).value;
 }
 const lib = document.querySelector(`[data-pflib="${r}"]`);
 if (repos[r] && lib && lib.value === "pub") published_libs.push(r);
 });
 const svc = formSvcOrder.filter(n => formSvcSelected.has(n));
-const worktree = document.querySelector("input[name=pfMode]:checked").value === "wt";
 return { name, repos, bases, services: svc, worktree, readonly: worktree ? readonly : [], published_libs };
 }
 

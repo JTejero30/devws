@@ -100,6 +100,18 @@ node/npm y uv en el PATH. Todo cambio va con su test.
   En `/api/state` cada servicio da `local_libs` (las que tenia al arrancar si
   corre) y `libs_stale` si el espacio ya pide otras (hay que reiniciarlo). npm:
   no aplica.
+- Traer (ir al dia con el destino, p. ej. desa): el destino de cada rama propia
+  de un espacio worktree es su base (`bases` del perfil; en el formulario, "trae
+  de" para una rama que ya existe) o la rama por defecto de origin. `/api/state`
+  da por worktree `sync`: por repo `dest`, `behind` (commits de origin/<dest>
+  que no tiene, con lo ya traido; sin fetch) y `merging` (merge a medias).
+  `/api/profiles/{name}/sync[?repo=]` (trabajo `sync`): por repo exige su rama
+  y el worktree sin cambios, `git fetch origin <dest>` y `git merge --no-edit
+  origin/<dest>`; nunca rebase ni push. Con conflictos queda a medias y se avisa;
+  `/sync/abort?repo=` hace `git merge --abort`. Despues reinicia los servicios
+  del espacio que corren y usan lo traido (su repo o una libreria en local),
+  instalando antes sus dependencias si cambiaron. MCP: devws_update_branch,
+  devws_abort_merge y `sync` en cada espacio de devws_status.
 - `.env` de un servicio en worktree: se usa el del repo original. Las rutas
   relativas que nombra (p. ej. `CONFIG_PATH=infra/environments/local`) y que git
   ignora se copian del original al worktree al arrancar si faltan (nunca se

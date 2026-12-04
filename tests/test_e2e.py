@@ -1807,3 +1807,99 @@ def test_depurar_un_servicio_con_debugpy(ws):
     finally:
         c.delete("/api/worktrees/dbg?force=true")
         c.delete("/api/profiles/dbg")
+
+
+def push_to(root: Path, tmp: Path, repo: str, branch: str, files: dict[str, str], msg: str) -> None:
+    """Un compañero sube un commit a origin/<branch> desde su clon."""
+    d = tmp / f"clon-{repo}"
+    if not d.exists():
+        sh(tmp, "git", "clone", "-q", str(root / "_remotes" / f"{repo}.git"), str(d))
+        sh(d, "git", "config", "user.email", "otro@devws")
+        sh(d, "git", "config", "user.name", "otro")
+    sh(d, "git", "fetch", "-q", "origin")
+    sh(d, "git", "checkout", "-q", "-B", branch, f"origin/{branch}")
+    for name, content in files.items():
+        (d / name).write_text(content)
+    sh(d, "git", "add", ".")
+    sh(d, "git", "commit", "-q", "-m", msg)
+    sh(d, "git", "push", "-q", "origin", branch)
+
+
+def sync_info(c: Client, prof: str, repo: str) -> dict:
+    return c.get("/api/state")["worktrees"][prof]["sync"][repo]
+
+
+def test_traer_lo_nuevo_del_destino_a_la_rama_del_espacio(ws, tmp_path):
+    """Otros mergean en el destino (la base: main); el espacio lo trae con merge a
+    su rama, reinicia lo que corre y lo usa. Con cambios sin commitear no se
+    toca; con conflictos queda a medias y se puede abortar."""
+    c, root, dws = ws["c"], ws["root"], ws["dws"]
+    prof = {"name": "trae", "repos": {"api": "trae-a", "worker": "feat-a"}, "bases": {"api": "main"},
+            "readonly": ["worker"], "services": ["api"], "worktree": True}
+    c.post("/api/profiles", prof)
+    wt = dws / "worktrees" / "trae__api"
+    try:
+        c.post("/api/profiles/trae/start")
+        wait_job(c, "trae")
+        assert sync_info(c, "trae", "api") == {"dest": "main", "behind": 0, "merging": False}
+        assert "worker" not in c.get("/api/state")["worktrees"]["trae"]["sync"], "solo lectura: se actualiza solo"
+        (wt / "mio.txt").write_text("mio\n")
+        sh(wt, "git", "add", ".")
+        sh(wt, "git", "commit", "-q", "-m", "mio")
+        push_to(root, tmp_path, "api", "main", {"nuevo.txt": "de otro\n"}, "de otro")
+        c.post("/api/cleanup/fetch")  # Comprobar con origin: ya se ve cuanto falta
+        wait_job(c, "__origin")
+        assert sync_info(c, "trae", "api")["behind"] == 1
+
+        # con cambios sin commitear: no se toca
+        (wt / "mio.txt").write_text("a medias\n")
+        c.post("/api/profiles/trae/sync?repo=api")
+        j = wait_job(c, "trae", "error")
+        assert "sin commitear" in j["error"]
+        sh(wt, "git", "checkout", "--", "mio.txt")
+
+        push_to(root, tmp_path, "api", "main", {"otro.txt": "mas\n"}, "otro mas")  # sin fetch: lo trae
+        c.post("/api/profiles/trae/sync")
+        wait_job(c, "trae")
+        assert (wt / "nuevo.txt").read_text() == "de otro\n" and (wt / "otro.txt").exists()
+        assert (wt / "mio.txt").exists(), "merge: se conserva lo propio"
+        assert sh(wt, "git", "branch", "--show-current").strip() == "trae-a"
+        assert sh(wt, "git", "log", "-1", "--format=%s").startswith("Merge")
+        assert sync_info(c, "trae", "api")["behind"] == 0
+        lines = c.get("/api/logs/trae--actividad")["lines"]
+        assert any("merge de origin/main en trae-a (2 commits)" in l for l in lines), lines[-20:]
+        assert any("reiniciando api" in l for l in lines), lines[-20:]
+        assert svc(c, "trae/api")["status"] == "up"
+        c.post("/api/profiles/trae/sync")
+        wait_job(c, "trae")
+        assert any("ya tiene todo lo de main" in l for l in c.get("/api/logs/trae--actividad")["lines"])
+
+        # conflicto: queda a medias, se avisa y se puede abortar
+        (wt / "nuevo.txt").write_text("lo mio\n")
+        sh(wt, "git", "commit", "-q", "-am", "cambio mio")
+        push_to(root, tmp_path, "api", "main", {"nuevo.txt": "lo suyo\n"}, "cambio suyo")
+        c.post("/api/profiles/trae/sync?repo=api")
+        j = wait_job(c, "trae", "error")
+        assert "conflictos" in j["error"] and "nuevo.txt" in j["error"], j
+        assert sync_info(c, "trae", "api")["merging"] is True
+        c.post("/api/profiles/trae/sync?repo=api")
+        assert "merge a medias" in wait_job(c, "trae", "error")["error"]
+        err, info = mcp_tool(c, "devws_abort_merge", name="trae", repo="api")
+        assert not err, info
+        assert info["sync"]["api"]["merging"] is False
+        assert (wt / "nuevo.txt").read_text() == "lo mio\n"
+        st, _ = c.post("/api/profiles/trae/sync/abort?repo=api", ok=False)
+        assert st == 409
+        st, _ = c.post("/api/profiles/trae/sync?repo=worker", ok=False)
+        assert st == 400, "solo lectura: no tiene rama propia"
+
+        # MCP: trae (con el conflicto otra vez) y dice como ha ido
+        err, info = mcp_tool(c, "devws_update_branch", name="trae")
+        assert not err and info["status"] == "error" and "conflictos" in info["error"], info
+        assert info["sync"]["api"]["merging"] is True
+        c.post("/api/profiles/trae/sync/abort?repo=api")
+    finally:
+        c.post("/api/profiles/trae/stop")
+        wait_job(c, "trae")
+        c.delete("/api/worktrees/trae?force=true")
+        c.delete("/api/profiles/trae")
