@@ -2633,10 +2633,6 @@ def sync_repo(job: Job, prof: dict, r: str) -> bool:
     cur = git(d, "branch", "--show-current").strip()
     if cur != want:
         raise RuntimeError(f"{r}: el worktree esta en {cur or 'detached'}, no en {want}")
-    dirty = wt_dirty(d)
-    if dirty:
-        raise RuntimeError(f"{r}: {dirty} fichero{'s' if dirty != 1 else ''} sin commitear: "
-                           "haz commit o stash antes de traer")
     dest = sync_dest(p, prof, r)
     if not dest:
         raise RuntimeError(f"{r}: no se sabe de que rama traer (sin base ni rama por defecto en origin)")
@@ -2653,16 +2649,31 @@ def sync_repo(job: Job, prof: dict, r: str) -> bool:
         job.step(f"{r}: ya tiene todo lo de {dest}")
         return False
     src = ref.removeprefix("refs/remotes/").removeprefix("refs/heads/")
-    job.step(f"{r}: merge de {src} en {want} ({n} commit{'s' if n != 1 else ''})")
-    rc = job.run(["git", "merge", "--no-edit", src], d, 300)
+    dirty = wt_dirty(d)
+    job.step(f"{r}: merge de {src} en {want} ({n} commit{'s' if n != 1 else ''})"
+             + (f"; guarda y vuelve a aplicar tus {dirty} fichero{'s' if dirty != 1 else ''} sin commitear"
+                if dirty else ""))
+    # --autostash: los cambios sin commitear se guardan antes y se vuelven a
+    # aplicar despues (con conflictos, al acabar el merge con commit o al abortarlo)
+    stashes = len(git(d, "stash", "list").splitlines())
+    rc = job.run(["git", "merge", "--no-edit", "--autostash", src], d, 300)
     if rc != 0:
         if merging(d):
             files = git(d, "diff", "--name-only", "--diff-filter=U").split()
             raise RuntimeError(f"{r}: conflictos al traer {dest} en {len(files)} fichero"
                                f"{'s' if len(files) != 1 else ''} ({', '.join(files[:3])}"
                                f"{', …' if len(files) > 3 else ''}): resuelvelos en "
-                               f"worktrees/{job.profile}__{r} y haz commit, o aborta el merge")
+                               f"worktrees/{job.profile}__{r} y haz commit, o aborta el merge"
+                               + ("; tus cambios sin commitear vuelven al acabar o abortar" if dirty else ""))
         raise RuntimeError(f"{r}: fallo el merge de {dest} (codigo {rc}); mira la actividad")
+    if len(git(d, "stash", "list").splitlines()) > stashes:
+        # el merge se hizo, pero tus cambios chocan con lo traido: git los aplica
+        # con marcas de conflicto y deja una copia en el stash
+        files = git(d, "diff", "--name-only", "--diff-filter=U").split()
+        raise RuntimeError(f"{r}: traido {dest}, pero tus cambios sin commitear chocan con lo nuevo en "
+                           f"{', '.join(files[:3]) or '?'}{', …' if len(files) > 3 else ''}: quedan con "
+                           f"marcas de conflicto en worktrees/{job.profile}__{r} para que los resuelvas; "
+                           "una copia sigue en el stash (git stash drop cuando acabes)")
     return True
 
 
@@ -3283,8 +3294,9 @@ Reglas:
   el servicio. Para usar la version publicada: published_libs.
 - Traer (devws_update_branch): para ir al dia con lo que mergean otros en el
   destino de una rama (su base, p. ej. desa), merge de origin/<destino> en el
-  worktree; nunca rebase ni push. Antes, commit o stash de lo que haya. Con
-  conflictos queda a medias: se resuelven y commit, o devws_abort_merge.
+  worktree; nunca rebase ni push. Lo que haya sin commitear se guarda y se
+  vuelve a aplicar (--autostash). Con conflictos queda a medias: se resuelven y
+  commit, o devws_abort_merge.
 - Depurar: devws_debug_service reinicia un servicio python del espacio activo
   con debugpy (sin --reload) y devuelve la configuracion attach de VS Code. El
   .code-workspace del espacio ya trae una por servicio ("devws: <servicio>").
@@ -3485,8 +3497,9 @@ def devws_update_branch(name: str, repo: str | None = None) -> dict:
     """Traer: merge en las ramas del espacio (o solo en la de `repo`) de lo nuevo
     de su destino en origin (su base, p. ej. desa; si no, la rama por defecto).
     Por repo, en `sync` de devws_status: dest, behind (commits que le faltan) y
-    merging. Exige el worktree sin cambios sin commitear. Con conflictos el merge
-    queda a medias en el worktree: resolverlos y hacer commit, o
+    merging. Los cambios sin commitear se guardan y se vuelven a aplicar
+    (--autostash). Con conflictos el merge queda a medias en el worktree
+    (los cambios vuelven al acabarlo o abortarlo): resolverlos y hacer commit, o
     devws_abort_merge. Reinicia los servicios afectados que corran. No hace push."""
     tool_call(api_profile_sync, name, repo=repo)
     return {**wait_job_done(name), **space_info(name)}
