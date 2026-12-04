@@ -1050,8 +1050,9 @@ def local_libs(sid: str, state: dict | None = None) -> list[tuple[str, Path]]:
     en vez de la version instalada en su venv: las de `[[libraries]]` de las que
     su repo es consumidor, que estan en el espacio (no en solo lectura) y que el
     perfil no pide publicadas (`published_libs`). Se ponen en el PYTHONPATH del
-    servicio (`src/` si la libreria la tiene): no se toca ningun venv, asi que
-    no hay nada que desmontar al quitarla del espacio. (nombre, carpeta)."""
+    servicio (`src/` si la libreria la tiene); al instalar las dependencias del
+    consumidor, ademas, va editable en su venv (deps_install_local_libs).
+    (nombre, carpeta)."""
     svc = service(sid.split("/")[-1])
     prof_name, _ = _split_svc_id(sid)
     if prof_name is None:  # servicio base: el del espacio in-place activo, si lo hay
@@ -1199,6 +1200,9 @@ def uv_sync_many(targets: list[str]) -> None:
             p = repo_path(name)
             subprocess.run(["uv", "sync"], cwd=p, capture_output=True, text=True, timeout=600,
                            stdin=subprocess.DEVNULL)
+            # puede haber deshecho una libreria del espacio instalada editable:
+            # que el proximo arranque lo vuelva a mirar
+            deps_stamp_file(name, p).unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -1936,10 +1940,23 @@ class Job:
             return run_cancellable(proc, timeout)[0]
 
 
-def deps_install(job: Job, rname: str, d: Path) -> None:
+def install_libs(job: Job, rname: str) -> list[tuple[str, Path]]:
+    """Librerias del espacio que el repo instala desde su codigo local en vez de
+    pedirlas al indice: las de space_libs, si se instala con el uv sync de siempre."""
+    r = next((r for r in repos() if r["name"] == rname), {})
+    prof = load_profile(job.profile)
+    if prof is None or install_cmd(r) != DEFAULT_INSTALL["python"]:
+        return []
+    return space_libs(job.profile, prof, rname)
+
+
+def deps_install(job: Job, rname: str, d: Path, libs: list[tuple[str, Path]] = ()) -> None:
     r = next((r for r in repos() if r["name"] == rname), {})
     cmd = install_cmd(r)
     if not cmd:
+        return
+    if libs and (d / "uv.lock").is_file():
+        deps_install_local_libs(job, rname, d, libs)
         return
     job.step(f"{rname}: instalando dependencias ({' '.join(cmd[:2])})")
     rc = job.run(cmd, d, 1800 if r.get("kind") == "npm" else 900)
@@ -1947,26 +1964,37 @@ def deps_install(job: Job, rname: str, d: Path) -> None:
         # registry de paquetes caido: reintentar con la cache local (wheels de otros repos)
         job.step(f"{rname}: uv sync --offline")
         rc = job.run(["uv", "sync", "--offline"], d, 900)
-        prof = load_profile(job.profile)
-        libs = space_libs(job.profile, prof, rname) if rc != 0 and prof else []
-        if libs:
-            # pide una version de una libreria del espacio que aun no esta publicada:
-            # lo del uv.lock sin esa libreria, que el servicio usa desde el espacio
-            # (PYTHONPATH). Sin sello: al siguiente arranque se vuelve a intentar entero
-            names = [dist_name(n, p) for n, p in libs]
-            job.step(f"{rname}: uv sync --frozen sin {', '.join(names)} (se usa la del espacio)")
-            extra = [a for n in names for a in ("--no-install-package", n)]
-            if job.run(["uv", "sync", "--frozen", *extra], d, 900) == 0:
-                job.step(f"AVISO {rname}: sus dependencias no se resuelven contra el indice "
-                         f"(¿pide una version de {', '.join(names)} sin publicar?); instalado lo "
-                         f"de su uv.lock y {', '.join(names)} desde el espacio")
-                deps_stamp_file(rname, d).unlink(missing_ok=True)
-                return
     if rc != 0:
         raise RuntimeError(f"{rname}: fallo la instalacion de dependencias (codigo {rc})")
     # despues de instalar: uv sync / npm install pueden crear o tocar el lockfile
     WT_DIR.mkdir(exist_ok=True)
-    deps_stamp_file(rname, d).write_text(deps_hash(rname, d))
+    deps_stamp_file(rname, d).write_text(deps_hash(rname, d, libs))
+
+
+def deps_install_local_libs(job: Job, rname: str, d: Path, libs: list[tuple[str, Path]]) -> None:
+    """Dependencias de un consumidor de librerias del espacio sin pedirlas al
+    indice: lo de su uv.lock salvo esas librerias (no se re-resuelve, asi vale
+    aunque pida una version aun sin publicar, y no se toca el uv.lock) y luego
+    cada libreria editable desde su codigo en el espacio (con sus dependencias,
+    tambien las nuevas). Al quitarla del espacio cambia el sello y un uv sync
+    normal vuelve a poner la publicada."""
+    names = [dist_name(n, p) for n, p in libs]
+    extra = [a for n in names for a in ("--no-install-package", n)]
+    job.step(f"{rname}: instalando dependencias (uv sync --frozen, sin {', '.join(names)})")
+    rc = job.run(["uv", "sync", "--frozen", *extra], d, 900)
+    if rc != 0:
+        job.step(f"{rname}: uv sync --frozen --offline")
+        rc = job.run(["uv", "sync", "--frozen", "--offline", *extra], d, 900)
+    if rc != 0:
+        raise RuntimeError(f"{rname}: fallo la instalacion de dependencias (codigo {rc})")
+    for (n, p), dist in zip(libs, names):
+        # --python: si no, uv pip usaria el venv del propio devws (VIRTUAL_ENV)
+        job.step(f"{rname}: {dist} editable desde el espacio ({p.name})")
+        if job.run(["uv", "pip", "install", "--python", str(d / ".venv"), "-e", str(p)], d, 900) != 0:
+            job.step(f"AVISO {rname}: no se pudo instalar {dist} editable; se usa desde el espacio "
+                     f"por el PYTHONPATH, pero sus dependencias nuevas no se instalan")
+    WT_DIR.mkdir(exist_ok=True)
+    deps_stamp_file(rname, d).write_text(deps_hash(rname, d, libs))
 
 
 # ficheros que definen las dependencias: si no cambian, no se reinstala
@@ -1982,16 +2010,22 @@ def deps_stamp_file(rname: str, d: Path) -> Path:
     return WT_DIR / f"{rname}.deps"
 
 
-def deps_hash(rname: str, d: Path) -> str:
+def deps_hash(rname: str, d: Path, libs: list[tuple[str, Path]] = ()) -> str:
+    """Huella de lo que define sus dependencias: instalador, lockfiles y las
+    librerias del espacio que usa en local (cuales, donde y su pyproject.toml)."""
     r = next((r for r in repos() if r["name"] == rname), {})
     h = hashlib.sha256(json.dumps(install_cmd(r)).encode())
     for f in DEPS_FILES:
         if (d / f).is_file():
             h.update(f.encode() + b"\0" + (d / f).read_bytes())
+    for n, p in libs:
+        h.update(f"lib\0{n}\0{p}\0".encode())
+        if (p / "pyproject.toml").is_file():
+            h.update((p / "pyproject.toml").read_bytes())
     return h.hexdigest()
 
 
-def deps_needed(rname: str, d: Path) -> bool:
+def deps_needed(rname: str, d: Path, libs: list[tuple[str, Path]] = ()) -> bool:
     """Faltan las dependencias o cambiaron sus ficheros desde la ultima instalacion."""
     if deps_missing(rname, d):
         return True
@@ -1999,7 +2033,7 @@ def deps_needed(rname: str, d: Path) -> bool:
     if not install_cmd(r):
         return False
     f = deps_stamp_file(rname, d)
-    return not f.exists() or f.read_text().strip() != deps_hash(rname, d)
+    return not f.exists() or f.read_text().strip() != deps_hash(rname, d, libs)
 
 
 def deps_missing(rname: str, d: Path) -> bool:
@@ -2034,13 +2068,14 @@ def job_prepare(job: Job, prof: dict, deps: bool = False) -> None:
             job.step(f"AVISO {warn}")
     if deps:
         for rname in prof.get("repos", {}):
-            d = wt_dir_for(job.profile, rname)
-            if deps_needed(rname, d):
-                deps_install(job, rname, d)
+            d, libs = wt_dir_for(job.profile, rname), install_libs(job, rname)
+            if deps_needed(rname, d, libs):
+                deps_install(job, rname, d, libs)
 
 
 def job_checkout(job: Job, prof: dict) -> None:
-    """In-place: checkout en los repos originales (+ uv sync si cambia una libreria)."""
+    """In-place: checkout en los repos originales (+ uv sync si cambia una libreria;
+    sus consumidores, al arrancarlos: deps_originals)."""
     bases = prof.get("bases", {})
     libs = {l["name"]: l.get("consumers", []) for l in CONFIG.get("libraries", [])}
     for rname, branch in prof.get("repos", {}).items():
@@ -2050,9 +2085,8 @@ def job_checkout(job: Job, prof: dict) -> None:
         if warn:
             job.step(f"AVISO {warn}")
         if rname in libs and before != branch:
-            for target in [rname, *libs[rname]]:
-                job.step(f"{target}: uv sync (cambio la libreria {rname})")
-                job.run(["uv", "sync"], repo_path(target), 600)
+            job.step(f"{rname}: uv sync (cambio de rama)")
+            job.run(["uv", "sync"], repo_path(rname), 600)
 
 
 def job_start(job: Job, prof: dict, services_too: bool = True) -> list[str]:
@@ -2097,9 +2131,10 @@ def deps_originals(job: Job, sids: list[str]) -> list[str]:
         if wt_dir is not None or rname in seen:
             continue
         seen.add(rname)
-        if deps_needed(rname, p):
+        libs = install_libs(job, rname)
+        if deps_needed(rname, p, libs):
             try:
-                deps_install(job, rname, p)
+                deps_install(job, rname, p, libs)
             except RuntimeError as e:
                 job.step(f"AVISO {e}")
                 errors.append(str(e))
@@ -3076,7 +3111,9 @@ Reglas:
 - Librerias: si una libreria (libraries) esta en el espacio (y no en solo
   lectura), los servicios que la consumen la usan desde el codigo local del
   espacio (local_libs del servicio; va en su PYTHONPATH), aunque el servicio
-  corra desde su carpeta original. Un cambio en la libreria se ve al reiniciar
+  corra desde su carpeta original; sus dependencias se instalan sin pedir la
+  libreria al indice (va editable desde el espacio), asi que vale aunque pidan
+  una version aun sin publicar. Un cambio en la libreria se ve al reiniciar
   el servicio. Para usar la version publicada: published_libs.
 - Depurar: devws_debug_service reinicia un servicio python del espacio activo
   con debugpy (sin --reload) y devuelve la configuracion attach de VS Code. El

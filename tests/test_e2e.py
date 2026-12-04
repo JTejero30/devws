@@ -1623,16 +1623,43 @@ def fake_wheel(d: Path, name: str, version: str) -> None:
         z.writestr(f"{info}/RECORD", "")
 
 
-def test_consumidor_pide_version_sin_publicar_de_la_libreria_del_espacio(ws):
+# backend de build dentro del repo (sin descargar nada): la instalacion editable
+# es un .pth a la carpeta de la libreria
+LIB_BACKEND = '''import os, zipfile
+
+META = "Metadata-Version: 2.1\\nName: lib\\nVersion: 0.2\\nRequires-Dist: extra-dep\\n"
+
+
+def get_requires_for_build_editable(config_settings=None):
+    return []
+
+
+def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
+    name = "lib-0.2-py3-none-any.whl"
+    with zipfile.ZipFile(os.path.join(wheel_directory, name), "w") as z:
+        z.writestr("lib_local.pth", os.path.dirname(os.path.abspath(__file__)) + "\\n")
+        z.writestr("lib-0.2.dist-info/METADATA", META)
+        z.writestr("lib-0.2.dist-info/WHEEL", "Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")
+        z.writestr("lib-0.2.dist-info/RECORD", "")
+    return name
+
+
+get_requires_for_build_wheel, build_wheel = get_requires_for_build_editable, build_editable
+'''
+
+
+def test_consumidor_usa_la_libreria_del_espacio_sin_pedirla_al_indice(ws):
     """El consumidor (en el espacio) pide una version de la libreria que solo
-    existe en el espacio: uv sync no resuelve, pero se instala lo de su uv.lock
-    sin la libreria y el servicio arranca usandola desde el espacio."""
+    existe en el espacio: no se le pide al indice. Se instala lo de su uv.lock
+    sin ella y la libreria editable desde el espacio, con sus dependencias nuevas."""
     c, root, dws, port = ws["c"], ws["root"], ws["dws"], ws["ports"]["api"]
     fake_wheel(root / "_wheels", "lib", "0.1")  # lo "publicado"
+    fake_wheel(root / "_wheels", "extra_dep", "1.0")  # dependencia nueva de la libreria
     prof = {"name": "libver", "repos": {"lib": "libver-a", "api": "libver-a"},
             "bases": {"lib": "main", "api": "main"}, "services": ["api"], "worktree": True}
     c.post("/api/profiles", prof)
     api_wt, lib_wt = dws / "worktrees" / "libver__api", dws / "worktrees" / "libver__lib"
+    site = lambda: next((api_wt / ".venv" / "lib").glob("python*/site-packages"))
     try:
         prepare(c, "libver")
         pyproject = lambda req: (
@@ -1640,17 +1667,36 @@ def test_consumidor_pide_version_sin_publicar_de_la_libreria_del_espacio(ws):
             f'dependencies = ["{req}"]\n\n[tool.uv]\npackage = false\nno-index = true\n'
             f'find-links = [{json.dumps(str(root / "_wheels"))}]\n')
         (api_wt / "pyproject.toml").write_text(pyproject("lib>=0.1"))
-        install(c, "libver")  # crea su uv.lock con lib 0.1
-        assert (api_wt / "uv.lock").exists()
+        c.put("/api/profiles", {**prof, "published_libs": ["lib"]})
+        install(c, "libver")  # publicada: uv sync de siempre, crea su uv.lock con lib 0.1
+        lock = (api_wt / "uv.lock").read_text()
+        assert (site() / "lib-0.1.dist-info").is_dir()
+        c.put("/api/profiles", prof)  # en local
         (api_wt / "pyproject.toml").write_text(pyproject("lib>=0.2"))
+        (lib_wt / "pyproject.toml").write_text(
+            '[project]\nname = "lib"\nversion = "0.2"\nrequires-python = ">=3.12"\n'
+            'dependencies = ["extra-dep"]\n\n[build-system]\nrequires = []\n'
+            'build-backend = "backend"\nbackend-path = ["."]\n\n[tool.uv]\nno-index = true\n'
+            f'find-links = [{json.dumps(str(root / "_wheels"))}]\n')
+        (lib_wt / "backend.py").write_text(LIB_BACKEND)
         (lib_wt / "libmod.py").write_text('VALUE = "sin publicar"\n')
         c.post("/api/profiles/libver/start")
         wait_job(c, "libver")
         lines = c.get("/api/logs/libver--actividad")["lines"]
-        assert any("uv sync --frozen sin lib" in l for l in lines), lines[-20:]
-        assert any("AVISO api:" in l and "uv.lock" in l for l in lines), lines[-20:]
+        assert any("uv sync --frozen, sin lib" in l for l in lines), lines[-20:]
+        assert any("lib editable desde el espacio" in l for l in lines), lines[-20:]
+        assert not any("AVISO api" in l for l in lines), lines[-20:]
+        assert (site() / "lib-0.2.dist-info").is_dir() and (site() / "extra_dep").is_dir()
+        assert (site() / "lib_local.pth").read_text().strip() == str(lib_wt)
+        assert (api_wt / "uv.lock").read_text() == lock, "no se toca su uv.lock"
         assert fetch(port, "/lib") == "sin publicar"
-        assert not (dws / "worktrees" / "libver__api.deps").exists(), "sin sello: se reintenta entero"
+        install(c, "libver")
+        assert not installed_now(c, "libver"), "nada ha cambiado: no reinstala"
+        # vuelve a la publicada: cambia el sello y un uv sync normal la pone
+        (api_wt / "pyproject.toml").write_text(pyproject("lib>=0.1"))
+        c.put("/api/profiles", {**prof, "published_libs": ["lib"]})
+        install(c, "libver")
+        assert (site() / "lib-0.1.dist-info").is_dir() and not (site() / "lib_local.pth").exists()
     finally:
         c.post("/api/profiles/libver/stop")
         wait_job(c, "libver")
