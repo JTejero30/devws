@@ -100,11 +100,12 @@ node/npm y uv en el PATH. Todo cambio va con su test.
   En `/api/state` cada servicio da `local_libs` (las que tenia al arrancar si
   corre) y `libs_stale` si el espacio ya pide otras (hay que reiniciarlo). npm:
   no aplica.
-- Traer (ir al dia con el destino, p. ej. desa): el destino de cada rama propia
+- Traer (ir al dia con la rama de la que partio): el destino de cada rama propia
   de un espacio worktree es su base (`bases` del perfil; en el formulario, "trae
-  de" para una rama que ya existe) o la de integracion: la primera de
-  `INTEGRATION_BRANCHES` (desa, develop) que este en origin, si no la rama por
-  defecto (`integration_branch`; tambien protegida en Limpieza). `/api/state`
+  de" para una rama que ya existe; o desde la que devws la creo), la rama de la
+  que partio segun el reflog de git ("Created from origin/<rama>",
+  `branch_origin`) o, si no se sabe, la rama por defecto (`branch_dest`). Nunca
+  nombres de rama fijos. `/api/state`
   da por worktree `sync`: por repo `dest`, `behind` (commits de origin/<dest>
   que no tiene, con lo ya traido; sin fetch) y `merging` (merge a medias).
   `/api/profiles/{name}/sync[?repo=]` (trabajo `sync`): por repo exige su rama,
@@ -157,7 +158,7 @@ node/npm y uv en el PATH. Todo cambio va con su test.
 - Limpieza (`/api/cleanup`): por espacio, ultimo uso (`used` en state, reflog y
   ficheros con cambios de sus worktrees, `created_at`), tamaño (du en segundo
   plano) y estado de cada rama: nunca subida, commits sin subir, stash, sin
-  mergear, mergeada en su destino (base del perfil o `integration_branch`; con
+  mergear, mergeada en su destino (`branch_dest`; con
   `git merge-tree`, vale para merge, squash y rebase) o borrada en origin.
   Veredicto: borrable (solo si su rama ya esta mergeada y no se pierde nada;
   las de sus otros repos, mergeadas o sin commits propios), revisar (`STALE_DAYS`

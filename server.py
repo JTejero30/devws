@@ -899,17 +899,33 @@ def default_branch(p: Path) -> str | None:
     return next((b for b in ("main", "master") if _ref_exists(p, f"refs/remotes/origin/{b}")), None)
 
 
-# ramas de integracion: donde se mergean las features. Si origin tiene una, es
-# el destino por defecto de las ramas de un espacio (de donde se trae lo nuevo
-# y donde se mira si ya estan mergeadas), antes que la rama por defecto
-INTEGRATION_BRANCHES = ("desa", "develop")
+_branch_origins: dict[tuple[str, str], str] = {}
 
 
-def integration_branch(p: Path) -> str | None:
-    """Destino por defecto de una rama sin base: la primera de
-    INTEGRATION_BRANCHES que este en origin o, si no, la rama por defecto."""
-    return next((b for b in INTEGRATION_BRANCHES if _ref_exists(p, f"refs/remotes/origin/{b}")),
-                None) or default_branch(p)
+def branch_origin(p: Path, branch: str) -> str | None:
+    """Rama de la que partio `branch` al crearla en este repo, segun su reflog
+    ("branch: Created from origin/<rama>"), sin el origin/. None si no consta
+    o no sirve: se creo desde HEAD o copiando la propia rama de origin."""
+    key = (str(p), branch)
+    if key in _branch_origins:
+        return _branch_origins[key]
+    try:
+        log = git(p, "reflog", "show", "--format=%gs", f"refs/heads/{branch}", "--").splitlines()
+    except RuntimeError:
+        return None
+    m = re.match(r"branch: Created from (?:refs/remotes/|refs/heads/)?(.+)$", log[-1].strip()) if log else None
+    src = m[1].removeprefix("origin/") if m else None
+    if not src or src.startswith("HEAD") or src == branch:
+        return None
+    _branch_origins[key] = src  # no cambia: se guarda
+    return src
+
+
+def branch_dest(p: Path, branch: str | None, base: str | None) -> str | None:
+    """Destino de una rama (de donde se trae lo nuevo y donde se mira si ya esta
+    mergeada): la base del perfil ("trae de", o desde la que devws la creo), la
+    rama de la que partio (reflog) o, si no se sabe, la rama por defecto."""
+    return base or (branch and branch_origin(p, branch)) or default_branch(p)
 
 
 def is_ancestor(repo_dir: Path, a: str, b: str) -> bool:
@@ -2319,7 +2335,7 @@ def own_repos(prof: dict) -> list[str]:
 @app.post("/api/profiles/{name}/sync")
 def api_profile_sync(name: str, repo: str | None = None):
     """Traer: merge en las ramas del espacio (o solo en la de `repo`) de lo nuevo
-    de su destino en origin (su base o desa, develop o la rama por defecto).
+    de su destino en origin (su base o la rama de la que partio).
     Reinicia los servicios afectados que esten corriendo."""
     prof = _profile_or_404(name)
     if not prof.get("worktree") or prof.get("env_branch"):
@@ -2595,10 +2611,8 @@ def merging(d: Path) -> bool:
 
 
 def sync_dest(p: Path, prof: dict, r: str) -> str | None:
-    """Rama de la que se trae lo nuevo (y en la que se integrara): la base del
-    perfil para ese repo o, si no tiene, la de integracion (desa, develop o la
-    rama por defecto de origin)."""
-    return prof.get("bases", {}).get(r) or integration_branch(p)
+    """Rama de la que se trae lo nuevo en el repo `r` del espacio (branch_dest)."""
+    return branch_dest(p, prof.get("repos", {}).get(r), prof.get("bases", {}).get(r))
 
 
 def sync_status(profile: str, prof: dict) -> dict:
@@ -2882,7 +2896,7 @@ def repo_report(profile: str, r: str, d: Path | None, branch: str | None, readon
         if e["branch"] and not readonly and _ref_exists(p, f"refs/heads/{e['branch']}"):
             if r not in stashes:
                 stashes[r] = stash_counts(p)
-            e["health"] = branch_health(p, e["branch"], dest or integration_branch(p), stashes[r])
+            e["health"] = branch_health(p, e["branch"], branch_dest(p, e["branch"], dest), stashes[r])
     except (RuntimeError, HTTPException) as ex:
         e["error"] = str(ex.detail if isinstance(ex, HTTPException) else ex)
     return e, last
@@ -3085,7 +3099,7 @@ def cleanup_targets(t: CleanupTargets) -> list[dict]:
 def branch_kept_by(p: Path, repo: str, branch: str, profile: str, removing: set[Path]) -> str | None:
     """Por que no se puede borrar la rama aunque sea del espacio: protegida,
     la usa otro espacio (o es su base) o esta abierta en otro sitio."""
-    if branch in PROTECTED_BRANCHES or branch in (default_branch(p), integration_branch(p)):
+    if branch in PROTECTED_BRANCHES or branch == default_branch(p):
         return "rama protegida"
     for f in sorted(PROFILES_DIR.glob("*.toml")) if PROFILES_DIR.exists() else []:
         try:
@@ -3117,7 +3131,7 @@ def branch_plan(profile: str, repo: str, branch: str, new: bool, dest: str | Non
         e["keep_local"] = why if has_local else None
         e["keep_remote"] = why if has_remote and new else None
         return e
-    dest = dest or integration_branch(p)
+    dest = branch_dest(p, branch, dest)
     dref = dest_ref(p, dest)
     dname = dest if dref else None
     if has_local:
@@ -3510,7 +3524,8 @@ def devws_install_deps(name: str) -> dict:
 @mcp.tool()
 def devws_update_branch(name: str, repo: str | None = None) -> dict:
     """Traer: merge en las ramas del espacio (o solo en la de `repo`) de lo nuevo
-    de su destino en origin (su base; si no, desa, develop o la rama por defecto).
+    de su destino en origin (trae de del perfil o la rama de la que partio;
+    si no se sabe, la rama por defecto).
     Por repo, en `sync` de devws_status: dest, behind (commits que le faltan) y
     merging. Los cambios sin commitear se guardan y se vuelven a aplicar
     (--autostash). Con conflictos el merge queda a medias en el worktree

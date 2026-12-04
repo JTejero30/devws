@@ -1922,30 +1922,35 @@ def test_traer_lo_nuevo_del_destino_a_la_rama_del_espacio(ws, tmp_path):
         c.delete("/api/profiles/trae")
 
 
-def test_destino_por_defecto_es_la_rama_de_integracion(ws, tmp_path):
-    """Sin base en el perfil, el destino de una rama es desa (o develop) si esta
-    en origin, antes que la rama por defecto: de ahi se trae y ahi se mira si
-    ya esta mergeada."""
-    c, root, dws = ws["c"], ws["root"], ws["dws"]
-    c.post("/api/profiles", {"name": "integ", "repos": {"lib": "feat-a"}, "services": [], "worktree": True})
+def test_destino_es_la_rama_de_la_que_partio(ws, tmp_path):
+    """Sin "trae de" en el perfil, el destino de una rama es aquella de la que
+    partio (segun git); de ahi se trae y ahi se mira si ya esta mergeada. Con
+    "trae de" (bases), manda el perfil."""
+    c, root = ws["c"], ws["root"]
     lib = root / "lib"
+    d = tmp_path / "clon-lib"
+    sh(tmp_path, "git", "clone", "-q", str(root / "_remotes" / "lib.git"), str(d))
+    sh(d, "git", "push", "-q", "origin", "HEAD:integ-x")
+    sh(lib, "git", "fetch", "-q", "origin")
+    sh(lib, "git", "branch", "--no-track", "dz-b", "origin/integ-x")  # rama creada fuera de devws
+    prof = {"name": "integ", "repos": {"lib": "dz-b"}, "services": [], "worktree": True}
+    c.post("/api/profiles", prof)
     try:
         prepare(c, "integ")
-        assert sync_info(c, "integ", "lib")["dest"] == "main", "sin desa: la rama por defecto"
-        d = tmp_path / "clon-lib"
-        sh(tmp_path, "git", "clone", "-q", str(root / "_remotes" / "lib.git"), str(d))
-        sh(d, "git", "-c", "user.email=o@d", "-c", "user.name=o", "commit", "-q", "--allow-empty", "-m", "en desa")
-        sh(d, "git", "push", "-q", "origin", "HEAD:desa")
+        assert sync_info(c, "integ", "lib") == {"dest": "integ-x", "behind": 0, "merging": False}
+        sh(d, "git", "-c", "user.email=o@d", "-c", "user.name=o", "commit", "-q", "--allow-empty", "-m", "nuevo")
+        sh(d, "git", "push", "-q", "origin", "HEAD:integ-x")
         sh(lib, "git", "fetch", "-q", "origin")
-        info = sync_info(c, "integ", "lib")
-        assert info["dest"] == "desa" and info["behind"] == 1, info
-        space = c.get("/api/cleanup")["spaces"]["integ"]
-        assert space["repos"][0]["health"]["dest"] == "desa"
+        assert sync_info(c, "integ", "lib")["behind"] == 1
+        assert c.get("/api/cleanup")["spaces"]["integ"]["repos"][0]["health"]["dest"] == "integ-x"
         c.post("/api/profiles/integ/sync")
         wait_job(c, "integ")
         assert sync_info(c, "integ", "lib")["behind"] == 0
+        c.put("/api/profiles", {**prof, "bases": {"lib": "main"}})  # "trae de" manda
+        assert sync_info(c, "integ", "lib")["dest"] == "main"
     finally:
         c.delete("/api/worktrees/integ?force=true")
         c.delete("/api/profiles/integ")
-        sh(lib, "git", "push", "-q", "origin", "--delete", "desa")
+        sh(lib, "git", "branch", "-q", "-D", "dz-b")
+        sh(lib, "git", "push", "-q", "origin", "--delete", "integ-x")
         sh(lib, "git", "fetch", "-q", "--prune", "origin")

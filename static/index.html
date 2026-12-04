@@ -1170,10 +1170,10 @@ ${branches.map(b => `<option value="${esc(b)}" data-b="${esc(b)}" ${b === cur ? 
 title="Para repos en los que no vas a desarrollar (p. ej. un servicio en desa): el worktree se queda en lo último de la rama sin abrirla, así otros espacios pueden usar la misma rama a la vez. No hagas commits ahí.">
 <input type="checkbox" data-pfro="${esc(r.name)}" ${readonly.includes(r.name) ? "checked" : ""} onchange="pfRefresh(this.closest('.row'))"> solo lectura</label>
 <label class="pf-dest" style="display:none;width:auto;gap:4px;align-items:center"
-title="Rama de la que «traer» lo nuevo (merge) y en la que se mira si ya está mergeada, p. ej. desa. Por defecto: desa o develop si están en origin; si no, la rama por defecto de origin.">
+title="Rama de la que «traer» lo nuevo (merge) y en la que se mira si ya está mergeada, Automático: la rama de la que partió (si git lo sabe); si no, la rama por defecto de origin.">
 <span class="hint">trae de</span>
 <select data-pfdest="${esc(r.name)}" aria-label="rama de la que trae ${esc(r.name)}">
-<option value="">por defecto</option>${branches.map(b => `<option value="${esc(b)}" ${!isNew && b === bases[r.name] ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></label>
+<option value="">automático (de la que partió)</option>${branches.map(b => `<option value="${esc(b)}" ${!isNew && b === bases[r.name] ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></label>
 ${r.kind === "python" && (r.consumers || []).length ? `<label class="pf-lib" style="display:none;width:auto;gap:4px;align-items:center"
 title="En local: los servicios que usan la librería importan el código de este espacio en vez de la versión publicada instalada en su venv. Cambias la librería, reinicias el servicio y lo ves. Publicada: la de su venv, como siempre.">
 <span class="hint">${esc(r.consumers.join(", "))} la usa${r.consumers.length > 1 ? "n" : ""}</span>
