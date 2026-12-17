@@ -13,6 +13,7 @@ import time
 import tomllib
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import psutil
 from fastapi import FastAPI, HTTPException, Request
@@ -1410,6 +1411,15 @@ def debug_attach(svc: dict) -> dict:
             "connect": {"host": "127.0.0.1", "port": debug_port_of(svc)}}
 
 
+def debug_task(profile: str, svc: dict) -> dict:
+    """Tarea de VS Code que pide a devws el servicio en depuracion (lo arranca
+    con debugpy si hace falta y espera a que este arriba) antes del attach."""
+    url = f"http://127.0.0.1:{WEB_PORT}/api/services/wt/{quote(profile, safe='')}/{quote(svc['name'], safe='')}/debug"
+    return {"label": f"devws: depurar {svc['name']}", "type": "process", "command": "curl",
+            "args": ["-sS", "--fail-with-body", "--max-time", "600", "-X", "POST", url],
+            "problemMatcher": [], "presentation": {"reveal": "silent", "panel": "dedicated"}}
+
+
 def _start_service(svc: dict, port: int, killed: list,
                    name: str | None = None, wt_dir: Path | None = None,
                    path: Path | None = None, debug: bool = False,
@@ -1493,6 +1503,24 @@ def _start_service(svc: dict, port: int, killed: list,
         return {"ok": True, "warn": f"proceso lanzado (pid {proc.pid}) pero el puerto {port} "
                 "no respondio a tiempo; revisa el log"}
     return {"ok": True, "warn": f"el puerto {port} sigue sin responder; revisa el log"}
+
+
+@app.post("/api/services/{name}/debug")
+def api_debug(name: str):
+    """Deja el servicio corriendo con debugpy: si ya lo esta, no lo toca; si no,
+    lo para y lo arranca en depuracion. Error HTTP si no queda arrancado (lo
+    llama la tarea previa de cada attach del .code-workspace: asi F5 en VS Code
+    basta, sin pulsar antes "depurar" en devws)."""
+    entry = load_state()["services"].get(name)
+    if entry and entry.get("debug_port") and pid_alive(entry["pid"]):
+        return {"ok": True, "msg": f"ya estaba en depuracion en :{entry['debug_port']}",
+                "pid": entry["pid"], "debug_port": entry["debug_port"]}
+    _svc_ctx(name)  # 404 antes de parar nada
+    api_down(name)
+    r = api_up(name, debug=True)
+    if not r.get("ok"):
+        raise HTTPException(409, f"{name}: {r.get('msg') or r.get('warn') or 'no arranco'}")
+    return r
 
 
 @app.post("/api/services/{name}/down")
@@ -2453,6 +2481,11 @@ def api_wt_up(profile: str, name: str, force: bool = False, debug: bool = False)
     return api_up(f"{profile}/{name}", force=force, debug=debug)
 
 
+@app.post("/api/services/wt/{profile}/{name}/debug")
+def api_wt_debug(profile: str, name: str):
+    return api_debug(f"{profile}/{name}")
+
+
 @app.post("/api/services/wt/{profile}/{name}/down")
 def api_wt_down_svc(profile: str, name: str):
     return api_down(f"{profile}/{name}")
@@ -2490,10 +2523,13 @@ def code_workspace(name: str, dirs: list[str]) -> dict:
     """Carpetas del espacio y, para depurar, una configuracion attach por cada
     servicio python suyo (y "todos" si hay varios)."""
     svcs = [service(s) for s in profile_services(load_profile(name) or {})]
-    confs = [debug_attach(s) for s in svcs if py_index(s["cmd"]) is not None]
+    py = [s for s in svcs if py_index(s["cmd"]) is not None]
+    tasks = [debug_task(name, s) for s in py]
+    confs = [{**debug_attach(s), "preLaunchTask": t["label"]} for s, t in zip(py, tasks)]
     out = {"folders": [{"path": d} for d in dirs]}
     if confs:
         out["launch"] = {"version": "0.2.0", "configurations": confs}
+        out["tasks"] = {"version": "2.0.0", "tasks": tasks}
         if len(confs) > 1:
             out["launch"]["compounds"] = [{"name": "devws: todos",
                                            "configurations": [c["name"] for c in confs]}]
@@ -3494,8 +3530,7 @@ def devws_debug_service(service: str, space: str | None = None) -> dict:
         raise ToolError(f"no existe el espacio {space}")
     sid = f"{space}/{service}" if prof and prof.get("worktree") else service
     svc = tool_call(_svc_ctx, sid)[0]
-    tool_call(api_down, sid)
-    r = tool_call(api_up, sid, debug=True)
+    r = tool_call(api_debug, sid)
     return {**r, "attach": debug_attach(svc)}
 
 

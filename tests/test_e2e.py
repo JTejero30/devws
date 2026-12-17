@@ -1792,6 +1792,18 @@ def test_depurar_un_servicio_con_debugpy(ws):
         assert svc(c, "api")["debugging"]
         err, info = mcp_tool(c, "devws_debug_service", service="web")
         assert err and "python" in info
+        # /debug (la tarea previa del attach, F5 en VS Code): si ya esta en
+        # depuracion no lo toca; si corre normal, lo reinicia con debugpy
+        pid = svc(c, "api")["pid"]
+        r = c.post("/api/services/api/debug")
+        assert r["ok"] and "ya estaba" in r["msg"] and svc(c, "api")["pid"] == pid, r
+        restart(c, "/api/services/api")
+        assert "debugging" not in svc(c, "api")
+        r = c.post("/api/services/api/debug")
+        assert r["ok"] and r["debug_port"] == dport and svc(c, "api")["debugging"], r
+        assert port_open(dport)
+        st, r = c.post("/api/services/web/debug", ok=False)
+        assert st == 400 and "python" in r["detail"]
     finally:
         c.post("/api/services/api/down")
     # el .code-workspace del espacio: un attach por servicio python y "todos"
@@ -1800,10 +1812,15 @@ def test_depurar_un_servicio_con_debugpy(ws):
     try:
         prepare(c, "dbg")
         c.post("/api/worktrees/dbg/open")
-        launch = json.loads((dws / "workspaces" / "dbg.code-workspace").read_text())["launch"]
+        wsj = json.loads((dws / "workspaces" / "dbg.code-workspace").read_text())
+        launch = wsj["launch"]
         assert [(x["name"], x["connect"]["port"]) for x in launch["configurations"]] == \
             [("devws: worker", 5678), ("devws: api", dport)]
         assert launch["compounds"][0]["configurations"] == ["devws: worker", "devws: api"]
+        # F5 basta: cada attach tiene antes una tarea que pide a devws el servicio en depuracion
+        tasks = {t["label"]: t for t in wsj["tasks"]["tasks"]}
+        t = tasks[launch["configurations"][1]["preLaunchTask"]]
+        assert t["command"] == "curl" and t["args"][-1].endswith("/api/services/wt/dbg/api/debug"), t
     finally:
         c.delete("/api/worktrees/dbg?force=true")
         c.delete("/api/profiles/dbg")

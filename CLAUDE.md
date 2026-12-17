@@ -134,7 +134,11 @@ node/npm y uv en el PATH. Todo cambio va con su test.
   del python del servicio si lo tiene, o el que trae la extension Python Debugger
   de VS Code (`~/.vscode/extensions/ms-python.debugpy-*/bundled/libs`, va en el
   PYTHONPATH; no se toca el venv). El `.code-workspace` del espacio trae una
-  configuracion attach por servicio python ("devws: <servicio>") y "devws: todos".
+  configuracion attach por servicio python ("devws: <servicio>") y "devws: todos",
+  cada una con una tarea previa (`preLaunchTask`, curl a
+  `POST /api/services/wt/<perfil>/<servicio>/debug`) que lo deja corriendo con
+  debugpy (si ya lo esta no lo toca; si no, lo reinicia y espera a que este
+  arriba): asi F5 basta, sin pulsar antes "depurar".
   En `/api/state`: `debug_port` (se puede depurar) y `debugging` (corre asi).
 - Todo proceso hijo lleva stdin=/dev/null, y el servidor rellena los fd 0/1/2
   que le falten al arrancar (si no, Python muere con "Bad file descriptor").
