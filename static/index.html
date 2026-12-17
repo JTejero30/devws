@@ -121,10 +121,11 @@ width:min(960px, 92vw); height:min(700px, 85vh); display:flex; flex-direction:co
 #varsModal { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none; z-index:20; align-items:center; justify-content:center; }
 #varsModal .modal { background:var(--panel); border:1px solid var(--border); border-radius:10px; width:min(720px, 92vw); max-height:85vh; overflow:auto; padding:14px 16px; }
 #varsModal h2 { font-size:14px; margin:0 0 6px; }
-.vars textarea { width:100%; box-sizing:border-box; min-height:64px; font-family:ui-monospace,monospace; font-size:12px;
-background:#0d1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 8px; resize:vertical; }
-.vars details { margin-top:6px; }
-.vars summary { cursor:pointer; font-size:12px; color:var(--dim); }
+.vars-svc { padding:6px 0; border-top:1px solid var(--border); }
+.vars-h { font-size:13px; margin-bottom:4px; }
+.vars-row { display:flex; gap:6px; align-items:center; margin:4px 0; }
+.vars-row .vk { flex:0 1 240px; font-family:ui-monospace,monospace; }
+.vars-row .vv { flex:1; font-family:ui-monospace,monospace; }
 #termHost { flex:1; display:flex; min-height:0; }
 #allWrap { flex:1; display:flex; flex-direction:column; gap:8px; min-height:0; }
 .all-bar { display:flex; gap:8px; align-items:center; font-size:12px; }
@@ -903,7 +904,7 @@ $("#envBranch").value = p ? p.env_branch : "";
 envSvcSel = new Set(p ? profSvcs(p) : allServiceNames());
 envOverrides = p ? Object.fromEntries(Object.entries(p.repos || {}).filter(([, b]) => b !== p.env_branch)) : {};
 renderEnvForm();
-$("#envVars").innerHTML = varsEditorHtml("ev", p);
+$("#envVars").innerHTML = varsEditorHtml("ev", p, allServiceNames());
 $("#envForm").scrollIntoView({ behavior: "smooth", block: "nearest" });
 if (!name) $("#envName").focus();
 refreshRepos().then(renderEnvForm);
@@ -1184,7 +1185,7 @@ const cur = p ? profSvcs(p) : allServiceNames();
 formSvcOrder = [...cur, ...allServiceNames().filter(n => !cur.includes(n))];
 formSvcSelected = new Set(cur);
 renderFormServices();
-$("#pfVars").innerHTML = varsEditorHtml("pv", p);
+$("#pfVars").innerHTML = varsEditorHtml("pv", p, formSvcOrder);
 $("#profileForm").scrollIntoView({ behavior: "smooth", block: "nearest" });
 if (!name) $("#pfName").focus();
 // los avisos dependen de donde esta abierta cada rama ahora: se piden y se repasan
@@ -1342,41 +1343,45 @@ closeProfileForm(); await loadProfiles(); refresh(); loadCleanup();
 }
 
 // ---------------------------------------------------------------- variables de entorno
-// Las de un espacio o entorno pisan las del .env del repo original: para todos
-// sus servicios (env) o para uno (service_env). Se editan como un .env
-// (NOMBRE=valor por linea) en el formulario o desde la tarjeta.
-const varsText = o => Object.entries(o || {}).map(([k, v]) => `${k}=${v}`).join("\n");
-function textVars(t, where) {
-const out = {};
-t.split("\n").forEach((line, i) => {
-let l = line.trim();
-if (!l || l.startsWith("#")) return;
-if (l.startsWith("export ")) l = l.slice(7).trim();
-const j = l.indexOf("=");
-const k = j < 0 ? l : l.slice(0, j).trim();
-if (j < 0 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error(`variables de ${where}, línea ${i + 1}: usa NOMBRE=valor («${line.trim()}»)`);
-let v = l.slice(j + 1).trim();
-if (v.length > 1 && (v[0] === '"' || v[0] === "'") && v.at(-1) === v[0]) v = v.slice(1, -1);
-out[k] = v;
-});
-return out;
+// Por servicio: pisan las de su .env (service_env). Se editan como filas
+// clave-valor ("+ añadir variable" pone otra) en el formulario o desde la tarjeta.
+const VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const varsCount = p => Object.values((p && p.service_env) || {}).reduce((n, o) => n + Object.keys(o).length, 0);
+function varRowHtml(k = "", v = "") {
+return `<div class="vars-row"><input type="text" class="vk" aria-label="clave" placeholder="CLAVE" spellcheck="false" value="${esc(k)}">`
++ `<input type="text" class="vv" aria-label="valor" placeholder="valor" spellcheck="false" value="${esc(v)}">`
++ `<button type="button" class="link danger" title="quitar esta variable" aria-label="quitar esta variable" onclick="this.parentNode.remove()">×</button></div>`;
 }
-const varsCount = p => Object.keys((p && p.env) || {}).length + Object.values((p && p.service_env) || {}).reduce((n, o) => n + Object.keys(o).length, 0);
-function varsEditorHtml(id, p) {
+function varsAdd(btn) {
+const rows = btn.previousElementSibling;
+rows.insertAdjacentHTML("beforeend", varRowHtml());
+rows.lastElementChild.querySelector(".vk").focus();
+}
+// names: servicios a mostrar (se añaden los que ya tengan variables)
+function varsEditorHtml(id, p, names, title = true) {
 const se = (p && p.service_env) || {};
-const names = [...new Set([...allServiceNames(), ...Object.keys(se)])];
-const ta = (k, val, label) => `<textarea data-vars="${id}" data-svc="${esc(k)}" aria-label="${esc(label)}" placeholder="NOMBRE=valor (una por línea)" spellcheck="false">${esc(varsText(val))}</textarea>`;
-return `<div class="sect">Variables de entorno</div><div class="hint" style="margin-bottom:4px">Pisan las del .env del repo (y las de fuera). Una por línea: NOMBRE=valor. Se aplican al (re)arrancar cada servicio.</div>`
-+ ta("", p && p.env, "variables para todos los servicios")
-+ names.map(n => `<details ${Object.keys(se[n] || {}).length ? "open" : ""}><summary>solo para ${esc(n)}${Object.keys(se[n] || {}).length ? ` (${Object.keys(se[n]).length})` : ""}</summary>${ta(n, se[n], `variables solo para ${n}`)}</details>`).join("");
+names = [...new Set([...names, ...Object.keys(se)])];
+return (title ? `<div class="sect">Variables de entorno</div>` : "")
++ `<div class="hint" style="margin-bottom:4px">Por servicio. Pisan las del .env de su repo; se aplican al (re)arrancarlo.</div>`
++ names.map(n => `<div class="vars-svc" data-vars="${id}" data-svc="${esc(n)}">`
++ `<div class="vars-h">${esc(n)} <span class="hint">:${svcDef(n).port || "?"} · ${esc(svcDef(n).repo || "")}</span></div>`
++ `<div class="vars-rows">${Object.entries(se[n] || {}).map(([k, v]) => varRowHtml(k, v)).join("")}</div>`
++ `<button type="button" class="link" onclick="varsAdd(this)">+ añadir variable</button></div>`).join("");
 }
 function readVars(id) {
-const out = { env: {}, service_env: {} };
-document.querySelectorAll(`[data-vars="${id}"]`).forEach(t => {
-const s = t.dataset.svc, v = textVars(t.value, s || "todos los servicios");
-if (!s) out.env = v; else if (Object.keys(v).length) out.service_env[s] = v;
+const service_env = {};
+document.querySelectorAll(`[data-vars="${id}"]`).forEach(box => {
+const s = box.dataset.svc, out = {};
+box.querySelectorAll(".vars-row").forEach(r => {
+const k = r.querySelector(".vk").value.trim(), v = r.querySelector(".vv").value;
+if (!k && !v) return;
+if (!VAR_RE.test(k)) throw new Error(`${s}: clave inválida «${k}» (letras, números y _, sin empezar por número)`);
+if (k in out) throw new Error(`${s}: la clave ${k} está repetida`);
+out[k] = v;
 });
-return out;
+if (Object.keys(out).length) service_env[s] = out;
+});
+return { service_env };
 }
 function varsBtn(p) {
 const n = varsCount(p);
@@ -1386,9 +1391,9 @@ let varsFor = null;
 function openVars(name) {
 varsFor = name;
 $("#varsModalTitle").textContent = `Variables de entorno · ${name}`;
-$("#varsBody").innerHTML = varsEditorHtml("vm", profiles[name]);
+$("#varsBody").innerHTML = varsEditorHtml("vm", profiles[name], profSvcs(profiles[name]), false);
 $("#varsModal").style.display = "flex";
-const t = $("#varsBody textarea"); if (t) t.focus();
+const t = $("#varsBody input, #varsBody button"); if (t) t.focus();
 }
 function closeVars() { $("#varsModal").style.display = "none"; varsFor = null; }
 async function saveVars() {
