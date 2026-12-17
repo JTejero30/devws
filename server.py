@@ -306,6 +306,16 @@ class ProfileIn(BaseModel):
     # librerias del espacio que sus consumidores usan en su version publicada
     # (del indice de paquetes) en vez del codigo local; por defecto, el local
     published_libs: list[str] = []
+    # variables de entorno del espacio: pisan las del .env (y las del entorno de
+    # devws) de todos sus servicios; service_env, solo las de un servicio (y
+    # pisan a su vez las de env)
+    env: dict[str, str] = {}
+    service_env: dict[str, dict[str, str]] = {}
+
+
+class SpaceEnv(BaseModel):
+    env: dict[str, str] = {}
+    service_env: dict[str, dict[str, str]] = {}
 
 
 def repo_status(name: str) -> dict:
@@ -1067,17 +1077,32 @@ def local_libs(sid: str, state: dict | None = None) -> list[tuple[str, Path]]:
     consumidor, ademas, va editable en su venv (deps_install_local_libs).
     (nombre, carpeta)."""
     svc = service(sid.split("/")[-1])
+    prof_name, prof = svc_profile(sid, state)
+    if prof is None:
+        return []
+    return [(n, d / "src" if (d / "src").is_dir() else d) for n, d in space_libs(prof_name, prof, svc["repo"])]
+
+
+def svc_profile(sid: str, state: dict | None = None) -> tuple[str | None, dict | None]:
+    """Espacio al que pertenece el servicio: el de su id (perfil/servicio) o,
+    para un servicio base, el espacio in-place activo si lo hay."""
     prof_name, _ = _split_svc_id(sid)
-    if prof_name is None:  # servicio base: el del espacio in-place activo, si lo hay
+    if prof_name is None:
         prof_name = (state or load_state()).get("active_profile")
         prof = load_profile(prof_name) if prof_name else None
         if prof is None or prof.get("worktree"):
-            return []
-    else:
-        prof = load_profile(prof_name)
-        if prof is None:
-            return []
-    return [(n, d / "src" if (d / "src").is_dir() else d) for n, d in space_libs(prof_name, prof, svc["repo"])]
+            return None, None
+        return prof_name, prof
+    return prof_name, load_profile(prof_name)
+
+
+def space_env(sid: str, state: dict | None = None) -> dict[str, str]:
+    """Variables que el espacio le pone al servicio por encima de su .env: las
+    de `[env]` del perfil y, encima, las de `[service_env.<servicio>]`."""
+    _, prof = svc_profile(sid, state)
+    if prof is None:
+        return {}
+    return {**prof.get("env", {}), **prof.get("service_env", {}).get(sid.split("/")[-1], {})}
 
 
 def space_libs(prof_name: str, prof: dict, consumer: str) -> list[tuple[str, Path]]:
@@ -1424,6 +1449,9 @@ def _start_service(svc: dict, port: int, killed: list,
     for k, v in load_dotenv(dotenv_p).items():
         env.setdefault(k, v)
     copied = wt_copy_env_paths(dotenv_p, p) if wt_dir is not None else []
+    # las del espacio mandan sobre el .env y sobre el entorno de devws
+    overrides = space_env(name)
+    env.update(overrides)
     libs = local_libs(name)
     if libs:
         # el codigo local de la libreria por delante de la version instalada en el venv
@@ -1449,6 +1477,9 @@ def _start_service(svc: dict, port: int, killed: list,
                 if copied:
                     f.write(f"devws: copiado del repo original (lo nombra su .env y git lo ignora): "
                             f"{', '.join(copied)}\n".encode())
+                if overrides:
+                    f.write(f"devws: variables del espacio (pisan las del .env): "
+                            f"{', '.join(overrides)}\n".encode())
                 f.write(debug_note.encode())
         with open(logf_path, "ab") as logf:
             proc = subprocess.Popen(
@@ -1466,6 +1497,8 @@ def _start_service(svc: dict, port: int, killed: list,
             entry["wt"] = wt_dir.name
         if libs:
             entry["libs"] = [n for n, _ in libs]
+        if overrides:
+            entry["env"] = overrides
         if dport:
             entry["debug_port"] = dport
         with state_tx() as st:
@@ -1556,6 +1589,11 @@ def service_status(name: str, svc: dict, state: dict, conns: list | None = None)
             out["libs_stale"] = want
     else:
         out["local_libs"] = want
+    # variables del espacio: env_stale si corre con otras (hay que reiniciarlo)
+    want_env = space_env(name, state)
+    out["env"] = sorted(want_env)
+    if alive and entry.get("env", {}) != want_env:
+        out["env_stale"] = True
     try:
         out["repo_branch"] = git(p, "branch", "--show-current", timeout=5).strip() or None
     except Exception:
@@ -1746,6 +1784,11 @@ def profile_body(req: ProfileIn, created_at: str | None = None) -> str:
     if bases:
         body += ["", "[bases]"] + [f'{toml_str(r)} = {toml_str(b)}' for r, b in bases.items()]
     body += ["", "[services]", "services = [" + ", ".join(toml_str(s) for s in req.services) + "]"]
+    if req.env:
+        body += ["", "[env]"] + [f'{toml_str(k)} = {toml_str(v)}' for k, v in req.env.items()]
+    for s, vs in req.service_env.items():
+        if vs:
+            body += ["", f"[service_env.{toml_str(s)}]"] + [f'{toml_str(k)} = {toml_str(v)}' for k, v in vs.items()]
     return "\n".join(body) + "\n"
 
 
@@ -1753,7 +1796,8 @@ def profile_in(name: str, prof: dict) -> ProfileIn:
     return ProfileIn(name=name, repos=prof.get("repos", {}), worktree=bool(prof.get("worktree")),
                      services=prof.get("services", {}).get("services", []),
                      bases=prof.get("bases", {}), readonly=prof.get("readonly", []),
-                     env_branch=prof.get("env_branch"), published_libs=prof.get("published_libs", []))
+                     env_branch=prof.get("env_branch"), published_libs=prof.get("published_libs", []),
+                     env=prof.get("env", {}), service_env=prof.get("service_env", {}))
 
 
 BRANCH_RE = r"[A-Za-z0-9._/-]+"
@@ -1772,6 +1816,26 @@ def check_profile(req: ProfileIn) -> None:
         normalize_env(req)
     if req.readonly and not req.worktree:
         raise HTTPException(400, "solo lectura solo se puede usar en espacios worktree")
+    check_space_env(req)
+
+
+ENV_VAR_RE = r"[A-Za-z_][A-Za-z0-9_]*"
+
+
+def check_space_env(req: ProfileIn | SpaceEnv) -> None:
+    """Variables del espacio: nombres validos, servicios que existen; quita los
+    servicios sin variables."""
+    known = {s["name"] for s in services()}
+    unknown = [s for s in req.service_env if s not in known]
+    if unknown:
+        raise HTTPException(400, f"servicio desconocido en las variables: {', '.join(unknown)}")
+    for vs in [req.env, *req.service_env.values()]:
+        for k, v in vs.items():
+            if not re.fullmatch(ENV_VAR_RE, k):
+                raise HTTPException(400, f"nombre de variable invalido: {k!r} (letras, numeros y _, sin empezar por numero)")
+            if "\0" in v:
+                raise HTTPException(400, f"{k}: el valor no puede llevar el caracter NUL")
+    req.service_env = {s: vs for s, vs in req.service_env.items() if vs}
 
 
 def normalize_env(req: ProfileIn) -> None:
@@ -1821,6 +1885,20 @@ def api_profiles_update(req: ProfileIn):
                                  f", no un {'espacio' if old.get('env_branch') else 'entorno'}")
     profile_file(req.name).write_text(profile_body(req, old.get("created_at")))
     note_used(req.name)
+    return {"ok": True}
+
+
+@app.put("/api/profiles/{name}/env")
+def api_profile_env(name: str, req: SpaceEnv):
+    """Cambia solo las variables de entorno de un espacio o entorno (tambien
+    arrancado: se aplican al reiniciar sus servicios; env_stale lo avisa)."""
+    old = load_profile(check_name(name, "perfil"))
+    if old is None:
+        raise HTTPException(404, f"perfil no existe: {name}")
+    check_space_env(req)
+    pin = profile_in(name, old)
+    pin.env, pin.service_env = req.env, req.service_env
+    profile_file(name).write_text(profile_body(pin, old.get("created_at")))
     return {"ok": True}
 
 
@@ -3316,6 +3394,10 @@ Reglas:
   con debugpy (sin --reload) y devuelve la configuracion attach de VS Code. El
   .code-workspace del espacio ya trae una por servicio ("devws: <servicio>").
   En devws_status, debug_port en un servicio = esta corriendo en depuracion.
+- Variables de entorno: cada servicio usa el .env de su repo original; un
+  espacio (o entorno) puede pisar variables para todos sus servicios (env) o
+  para uno (service_env), con devws_set_env o al crearlo. Solo si el usuario
+  lo pide. Se aplican al (re)arrancar el servicio.
 - Estado de un servicio: up, starting, down, crashed (devws lo arranco y su
   proceso murio: mira su log), other_space (su puerto lo usa el servicio de otro
   espacio, en owner) o external (lo usa algo que no es de devws).
@@ -3383,8 +3465,11 @@ def space_info(name: str) -> dict:
                  for r in prof.get("repos", {}) if r in known},
         "active": state.get("active_profile") == name,
         "published_libs": prof.get("published_libs", []),
+        "env": prof.get("env", {}),
+        "service_env": prof.get("service_env", {}),
         "sync": sync_status(name, prof),
-        "services": [{**{k: st[k] for k in ("name", "port", "status", "local_libs") if st.get(k) or k != "local_libs"},
+        "services": [{**{k: st[k] for k in ("name", "port", "status", "local_libs", "env_stale")
+                         if st.get(k) or k not in ("local_libs", "env_stale")},
                       **({"debug_port": st["debug_port"]} if st.get("debugging") else {})}
                      for st in (service_status(i, service(i.split("/")[-1]), state, conns) for i in svc_ids)],
     }
@@ -3394,7 +3479,8 @@ def env_info(name: str, prof: dict) -> dict:
     st = env_status(name, prof)
     info = space_info(name)
     return {"name": name, "branch": st["branch"], "active": info["active"], "dirs": info["dirs"],
-            "repos": st["repos"], "fetched_at": st["fetched_at"], "services": info["services"]}
+            "repos": st["repos"], "fetched_at": st["fetched_at"], "services": info["services"],
+            "env": info["env"], "service_env": info["service_env"]}
 
 
 def env_or_error(name: str) -> dict:
@@ -3434,7 +3520,9 @@ def devws_status() -> dict:
 def devws_create_workspace(name: str, repos: dict[str, str], bases: dict[str, str] | None = None,
                            services: list[str] | None = None, start: bool = False,
                            readonly: list[str] | None = None,
-                           published_libs: list[str] | None = None) -> dict:
+                           published_libs: list[str] | None = None,
+                           env: dict[str, str] | None = None,
+                           service_env: dict[str, dict[str, str]] | None = None) -> dict:
     """Crea (o amplia, si ya existe) un espacio worktree: deja cada worktree en
     su rama, sin instalar dependencias (se instalan al arrancar o con
     devws_install_deps). Devuelve en `dirs` la ruta de cada worktree: edita ahi.
@@ -3453,6 +3541,10 @@ def devws_create_workspace(name: str, repos: dict[str, str], bases: dict[str, st
     services: NO lo pases salvo que el usuario pida arrancar solo algunos: sin
       el, el espacio arranca todos los servicios (los de repos que no estan en el
       espacio corren desde su carpeta original).
+    env, service_env: NO los pases salvo que el usuario pida variables de
+      entorno. env: variables para todos los servicios del espacio;
+      service_env: servicio -> variables solo suyas. Pisan las del .env del
+      repo. Al ampliar un espacio, las que pases se suman a las que ya tiene.
     start: arrancar tambien los servicios (para el espacio que este corriendo).
     """
     old = load_profile(name)
@@ -3464,7 +3556,8 @@ def devws_create_workspace(name: str, repos: dict[str, str], bases: dict[str, st
         tool_call(repo_path, r)
     if old is None:
         req = ProfileIn(name=name, repos=repos, worktree=True, services=services or [], bases=bases or {},
-                        readonly=readonly or [], published_libs=published_libs or [])
+                        readonly=readonly or [], published_libs=published_libs or [],
+                        env=env or {}, service_env=service_env or {})
         tool_call(api_profiles_save, req)
     else:
         req = profile_in(name, old)
@@ -3475,12 +3568,28 @@ def devws_create_workspace(name: str, repos: dict[str, str], bases: dict[str, st
             req.published_libs = published_libs
         if services is not None:
             req.services = services
+        req.env = {**req.env, **(env or {})}
+        for s, vs in (service_env or {}).items():
+            req.service_env = {**req.service_env, s: {**req.service_env.get(s, {}), **vs}}
         tool_call(api_profiles_update, req)
     if start:
         tool_call(api_profile_start, name, force=True)
     else:
         tool_call(start_job, name, "prepare")
     return {**wait_job_done(name), **space_info(name)}
+
+
+@mcp.tool()
+def devws_set_env(name: str, env: dict[str, str] | None = None,
+                  service_env: dict[str, dict[str, str]] | None = None) -> dict:
+    """Variables de entorno de un espacio o entorno fijo, que pisan las del .env
+    del repo (y las de fuera). REEMPLAZA las que tenga: lee antes env y
+    service_env en devws_status y pasa la lista completa. env: para todos sus
+    servicios; service_env: servicio -> variables solo suyas (pisan las de env).
+    Para quitarlas todas, pasa ambos vacios. Si el espacio corre, se aplican al
+    reiniciar cada servicio (env_stale en el servicio = hay que reiniciarlo)."""
+    tool_call(api_profile_env, name, SpaceEnv(env=env or {}, service_env=service_env or {}))
+    return space_info(name)
 
 
 @mcp.tool()

@@ -121,6 +121,15 @@ node/npm y uv en el PATH. Todo cambio va con su test.
   relativas que nombra (p. ej. `CONFIG_PATH=infra/environments/local`) y que git
   ignora se copian del original al worktree al arrancar si faltan (nunca se
   sobrescriben); se apunta en el log del servicio.
+- Variables del espacio (o entorno): `[env]` en el perfil, para todos sus
+  servicios, y `[service_env.<servicio>]`, solo para uno (pisa a `[env]`). Pisan
+  las del `.env` y las del entorno de devws; se ponen al arrancar el servicio
+  (en su log, los nombres). Para un servicio base: las del espacio in-place
+  activo. Se editan en el formulario o desde la tarjeta ("variables"):
+  `PUT /api/profiles/{name}/env` cambia solo eso, tambien con el espacio
+  arrancado. En `/api/state` cada servicio da `env` (nombres) y `env_stale` si
+  corre con otras (hay que reiniciarlo). MCP: devws_set_env (reemplaza),
+  `env`/`service_env` en devws_create_workspace (se suman) y en devws_status.
 - Dependencias de un worktree: solo al arrancarlo o con "instalar", y solo si
   cambian sus lockfiles (sello `worktrees/<perfil>__<repo>.deps`). Las de la
   carpeta original de un repo cuyo servicio arranca un espacio (no esta en el

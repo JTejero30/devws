@@ -32,7 +32,9 @@ async def app(scope, receive, send):
     if scope["type"] != "http":
         return
     body = os.getcwd().encode()
-    if scope["path"] == "/lib":  # que version de la libreria `lib` ve el servicio
+    if scope["path"].startswith("/env/"):  # valor de una variable de entorno
+        body = os.environ.get(scope["path"][5:], "-").encode()
+    elif scope["path"] == "/lib":  # que version de la libreria `lib` ve el servicio
         try:
             import libmod
             body = libmod.VALUE.encode()
@@ -1755,6 +1757,62 @@ def test_rutas_ignoradas_del_env_se_copian_al_worktree(ws):
         (api / ".env").write_text(env_orig)
         exclude.write_text("")
         shutil.rmtree(api / "conf")
+
+
+def test_variables_del_espacio_pisan_las_del_env(ws):
+    """Un espacio pone variables por encima del .env del repo original: para
+    todos sus servicios (env) o para uno (service_env, que pisa a env). Se
+    cambian con el espacio arrancado y se aplican al reiniciar (env_stale)."""
+    c, dws, ports = ws["c"], ws["dws"], ws["ports"]
+    for bad, msg in [({"env": {"1MAL": "x"}}, "nombre de variable invalido"),
+                     ({"service_env": {"nope": {"A": "1"}}}, "servicio desconocido")]:
+        st, out = c.post("/api/profiles", {"name": "vars", "repos": {"api": "vars-a"}, "bases": {"api": "main"},
+                                           "worktree": True, **bad}, ok=False)
+        assert st == 400 and msg in out["detail"], out
+    c.post("/api/profiles", {"name": "vars", "repos": {"api": "vars-a"}, "bases": {"api": "main"},
+                             "services": ["api", "worker"], "worktree": True,
+                             "env": {"DEVWS_TEST": "2", "OTRA": "todos"},
+                             "service_env": {"api": {"OTRA": "solo api"}, "worker": {}}})
+    prof = c.get("/api/profiles/vars")
+    assert prof["env"] == {"DEVWS_TEST": "2", "OTRA": "todos"}
+    assert prof["service_env"] == {"api": {"OTRA": "solo api"}}, "sin los servicios vacios"
+    try:
+        c.post("/api/profiles/vars/start")
+        wait_job(c, "vars")
+        assert fetch(ports["api"], "/env/DEVWS_TEST") == "2", "pisa el .env del original"
+        assert fetch(ports["api"], "/env/OTRA") == "solo api"
+        assert fetch(ports["worker"], "/env/OTRA") == "todos"
+        assert "variables del espacio (pisan las del .env): DEVWS_TEST, OTRA" in (dws / "logs" / "vars--api.log").read_text()
+        assert svc(c, "vars/api")["env"] == ["DEVWS_TEST", "OTRA"] and not svc(c, "vars/api").get("env_stale")
+
+        # editar (como la tarjeta) con el espacio arrancado: no toca lo demas del perfil
+        c.put("/api/profiles/vars/env", {"env": {"OTRA": "nueva"}})
+        prof = c.get("/api/profiles/vars")
+        assert prof["env"] == {"OTRA": "nueva"} and "service_env" not in prof
+        assert prof["repos"] == {"api": "vars-a"} and prof["bases"] == {"api": "main"}
+        assert svc(c, "vars/api")["env_stale"] and svc(c, "vars/worker")["env_stale"]
+        restart(c, "/api/services/wt/vars/api")
+        assert fetch(ports["api"], "/env/OTRA") == "nueva"
+        assert fetch(ports["api"], "/env/DEVWS_TEST") == "1", "vuelve la del .env"
+        assert not svc(c, "vars/api").get("env_stale")
+        st, out = c.put("/api/profiles/vars/env", {"env": {"A B": "x"}}, ok=False)
+        assert st == 400
+        assert c.put("/api/profiles/nope/env", {"env": {}}, ok=False)[0] == 404
+
+        # MCP: devws_set_env reemplaza; devws_status las da por espacio
+        err, info = mcp_tool(c, "devws_set_env", name="vars", service_env={"worker": {"OTRA": "mcp"}})
+        assert not err, info
+        assert info["env"] == {} and info["service_env"] == {"worker": {"OTRA": "mcp"}}
+        assert next(s for s in info["services"] if s["name"] == "worker")["env_stale"]
+        restart(c, "/api/services/wt/vars/worker")
+        assert fetch(ports["worker"], "/env/OTRA") == "mcp"
+        err, msg = mcp_tool(c, "devws_set_env", name="vars", env={"-x": "1"})
+        assert err and "nombre de variable invalido" in msg
+    finally:
+        c.post("/api/profiles/vars/stop")
+        wait_job(c, "vars")
+        c.delete("/api/worktrees/vars?force=true")
+        c.delete("/api/profiles/vars")
 
 
 def port_open(port: int) -> bool:
