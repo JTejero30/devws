@@ -118,6 +118,14 @@ align-items:center; justify-content:center; }
 width:min(960px, 92vw); height:min(700px, 85vh); display:flex; flex-direction:column; padding:14px 16px; }
 #logModal.full .modal { width:100vw; height:100vh; border-radius:0; border:none; padding:10px 12px; }
 #logModal h2 { font-size:14px; margin:0 0 10px; }
+#varsModal { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none; z-index:20; align-items:center; justify-content:center; }
+#varsModal .modal { background:var(--panel); border:1px solid var(--border); border-radius:10px; width:min(720px, 92vw); max-height:85vh; overflow:auto; padding:14px 16px; }
+#varsModal h2 { font-size:14px; margin:0 0 6px; }
+.vars-svc { padding:6px 0; border-top:1px solid var(--border); }
+.vars-h { font-size:13px; margin-bottom:4px; }
+.vars-row { display:flex; gap:6px; align-items:center; margin:4px 0; }
+.vars-row .vk { flex:0 1 240px; font-family:ui-monospace,monospace; }
+.vars-row .vv { flex:1; font-family:ui-monospace,monospace; }
 #termHost { flex:1; display:flex; min-height:0; }
 #allWrap { flex:1; display:flex; flex-direction:column; gap:8px; min-height:0; }
 .all-bar { display:flex; gap:8px; align-items:center; font-size:12px; }
@@ -206,6 +214,7 @@ white-space:pre-wrap; word-break:break-all; color:#c9d1d9; }
 <span class="hint" style="width:100%;padding-left:210px">La de todos sus repos. Abajo puedes poner otra en un repo concreto.</span></div>
 <div id="envServices" style="margin-top:8px"></div>
 <div id="envRepos" style="margin-top:8px"></div>
+<div id="envVars" class="vars" style="margin-top:8px"></div>
 <div class="p-actions">
 <button class="primary" onclick="saveEnv()">Guardar</button>
 <button onclick="closeEnvForm()">Cancelar</button>
@@ -232,6 +241,7 @@ white-space:pre-wrap; word-break:break-all; color:#c9d1d9; }
 </div></div>
 <div id="pfRepos"></div>
 <div id="pfServices" style="margin-top:8px"></div>
+<div id="pfVars" class="vars" style="margin-top:8px"></div>
 <div class="p-actions">
 <button class="primary" onclick="saveProfile()">Guardar</button>
 <button onclick="closeProfileForm()">Cancelar</button>
@@ -284,6 +294,16 @@ white-space:pre-wrap; word-break:break-all; color:#c9d1d9; }
 <div id="repos"></div>
 </div>
 </main>
+<div id="varsModal" onclick="if(event.target===this) closeVars()">
+<div class="modal">
+<h2 id="varsModalTitle">Variables de entorno</h2>
+<div id="varsBody" class="vars"></div>
+<div class="p-actions">
+<button class="primary" onclick="saveVars()">Guardar</button>
+<button onclick="closeVars()">Cancelar</button>
+</div>
+</div>
+</div>
 <div id="logModal" onclick="if(event.target===this) closeLogs()">
 <div class="modal">
 <div style="display:flex;align-items:center;gap:12px">
@@ -554,7 +574,7 @@ if (v.s && v.s.debug_port && ["up", "starting", "down", "crashed"].includes(v.st
 if (v.st === "crashed") acts.push(link("log", `openLogs('${esc(p.name)}','${id}')`, "l", "ver su log"));
 const why = v.st === "external" ? ` title="otro programa usa el puerto :${d.port}; al arrancar, devws lo para si es de desarrollo"` : "";
 return `<div class="svc"><span class="svc-n">${k} <span class="hint">:${d.port || "?"}</span></span>`
-+ `<span class="badge ${cls}"${why}>${esc(stLabel(v))}</span>${dbgHtml(d, v.s)}${libsHtml(v.s)}${acts.join("")}</div>`
++ `<span class="badge ${cls}"${why}>${esc(stLabel(v))}</span>${dbgHtml(d, v.s)}${libsHtml(v.s)}${envHtml(v.s)}${acts.join("")}</div>`
 + (v.st === "crashed" && v.s && v.s.last_line ? `<div class="svc-why" title="${esc(v.s.last_line)}">${esc(v.s.last_line)}</div>` : "");
 }
 // corre con debugpy: en VS Code, la configuracion "devws: <servicio>" del .code-workspace
@@ -569,6 +589,14 @@ if (!s) return "";
 const on = s.local_libs || [], want = s.libs_stale;
 let out = on.map(l => `<span class="badge lib" title="importa ${esc(l)} del código de este espacio, no la versión publicada de su venv">lib local: ${esc(l)}</span>`).join("");
 if (want) out += ` <span class="warn-t" title="el espacio ha cambiado de dónde coge sus librerías">· reinicia para usar ${want.length ? esc(want.join(", ")) + " en local" : "las publicadas"}</span>`;
+return out;
+}
+// variables del espacio que pisan las del .env (y si hay que reiniciarlo para aplicarlas)
+function envHtml(s) {
+if (!s) return "";
+const n = (s.env || []).length;
+let out = n ? `<span class="badge lib" title="variables del espacio que pisan las del .env: ${esc(s.env.join(", "))}">vars: ${n}</span>` : "";
+if (s.env_stale) out += ` <span class="warn-t" title="las variables del espacio han cambiado desde que arrancó">· reinicia para aplicar las variables</span>`;
 return out;
 }
 function origBranchSelect(r) {
@@ -732,6 +760,7 @@ status: lines.map(([c, h]) => `<div class="status-line ${c}">${h}</div>`).join("
 actions: `${primary}
 <button class="link" data-k="logs" onclick="openLogs('${nm}')">logs</button>
 ${edit}
+${varsBtn(p)}
 ${wtBtns}
 <button class="link" data-k="details" onclick="toggleDetails('${nm}')" aria-expanded="${detailsOpen.has(p.name)}" title="${detailsOpen.has(p.name) ? "vuelve a la vista corta" : "estado de cada rama (subida, sin mergear…), cambios sin commitear y repos de fuera del espacio"}">${detailsOpen.has(p.name) ? "menos" : "detalles"}</button>
 <span style="flex:1"></span>
@@ -817,7 +846,7 @@ return `<div class="p-card ${working ? "busy" : problems ? "warnb" : running ? "
 <div class="p-table"><div class="th">Repo</div><div class="th">Rama</div><div class="th">Origin</div><div class="th">Servicios</div>${rows}</div>
 ${lines.map(([c, h]) => `<div class="status-line ${c}">${h}</div>`).join("")}
 <div class="p-actions">${primary}${update}
-<button class="link" data-k="logs" onclick="openLogs('${nm}')">logs</button>${edit}${code}<span style="flex:1"></span>${del}</div>
+<button class="link" data-k="logs" onclick="openLogs('${nm}')">logs</button>${edit}${varsBtn(p)}${code}<span style="flex:1"></span>${del}</div>
 </div>`;
 }
 function renderEnvs() {
@@ -875,6 +904,7 @@ $("#envBranch").value = p ? p.env_branch : "";
 envSvcSel = new Set(p ? profSvcs(p) : allServiceNames());
 envOverrides = p ? Object.fromEntries(Object.entries(p.repos || {}).filter(([, b]) => b !== p.env_branch)) : {};
 renderEnvForm();
+$("#envVars").innerHTML = varsEditorHtml("ev", p, allServiceNames());
 $("#envForm").scrollIntoView({ behavior: "smooth", block: "nearest" });
 if (!name) $("#envName").focus();
 refreshRepos().then(renderEnvForm);
@@ -914,9 +944,11 @@ if (!env_branch) return toast("elige la rama del entorno", true);
 const services = allServiceNames().filter(n => envSvcSel.has(n));
 if (!services.length) return toast("elige al menos un servicio", true);
 const rs = envFormRepos(), repos = Object.fromEntries(Object.entries(envOverrides).filter(([r, b]) => b && rs.includes(r)));
+let vars;
+try { vars = readVars("ev"); } catch (e) { return toast(e.message, true); }
 try {
 await api("/api/profiles", { method: editingEnv ? "PUT" : "POST", headers: { "Content-Type": "application/json" },
-body: JSON.stringify({ name, env_branch, services, repos, worktree: true }) });
+body: JSON.stringify({ name, env_branch, services, repos, worktree: true, ...vars }) });
 toast(`entorno "${name}" ${editingEnv ? "actualizado" : "creado"}: pulsa Levantar para usarlo`);
 closeEnvForm(); await loadProfiles(); refresh();
 } catch (e) { toast(e.message, true); }
@@ -1153,6 +1185,7 @@ const cur = p ? profSvcs(p) : allServiceNames();
 formSvcOrder = [...cur, ...allServiceNames().filter(n => !cur.includes(n))];
 formSvcSelected = new Set(cur);
 renderFormServices();
+$("#pfVars").innerHTML = varsEditorHtml("pv", p, formSvcOrder);
 $("#profileForm").scrollIntoView({ behavior: "smooth", block: "nearest" });
 if (!name) $("#pfName").focus();
 // los avisos dependen de donde esta abierta cada rama ahora: se piden y se repasan
@@ -1291,11 +1324,12 @@ const lib = document.querySelector(`[data-pflib="${r}"]`);
 if (repos[r] && lib && lib.value === "pub") published_libs.push(r);
 });
 const svc = formSvcOrder.filter(n => formSvcSelected.has(n));
-return { name, repos, bases, services: svc, worktree, readonly: worktree ? readonly : [], published_libs };
+return { name, repos, bases, services: svc, worktree, readonly: worktree ? readonly : [], published_libs, ...readVars("pv") };
 }
 
 async function saveProfile() {
-const p = formPayload();
+let p;
+try { p = formPayload(); } catch (e) { return toast(e.message, true); }
 if (!p.name) return toast("ponle un nombre al espacio", true);
 if (!Object.keys(p.repos).length && !confirm("No has incluido ningún repo: los servicios correrán tal cual están. ¿Guardar igualmente?")) return;
 const busy = [...document.querySelectorAll("#pfRepos .pf-warn")].map(b => b.dataset.conflict).filter(Boolean);
@@ -1305,6 +1339,71 @@ await api("/api/profiles", { method: editingProfile ? "PUT" : "POST",
 headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) });
 toast(`espacio "${p.name}" ${editingProfile ? "actualizado" : "creado"}: pulsa Arrancar para usarlo`);
 closeProfileForm(); await loadProfiles(); refresh(); loadCleanup();
+} catch (e) { toast(e.message, true); }
+}
+
+// ---------------------------------------------------------------- variables de entorno
+// Por servicio: pisan las de su .env (service_env). Se editan como filas
+// clave-valor ("+ añadir variable" pone otra) en el formulario o desde la tarjeta.
+const VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const varsCount = p => Object.values((p && p.service_env) || {}).reduce((n, o) => n + Object.keys(o).length, 0);
+function varRowHtml(k = "", v = "") {
+return `<div class="vars-row"><input type="text" class="vk" aria-label="clave" placeholder="CLAVE" spellcheck="false" value="${esc(k)}">`
++ `<input type="text" class="vv" aria-label="valor" placeholder="valor" spellcheck="false" value="${esc(v)}">`
++ `<button type="button" class="link danger" title="quitar esta variable" aria-label="quitar esta variable" onclick="this.parentNode.remove()">×</button></div>`;
+}
+function varsAdd(btn) {
+const rows = btn.previousElementSibling;
+rows.insertAdjacentHTML("beforeend", varRowHtml());
+rows.lastElementChild.querySelector(".vk").focus();
+}
+// names: servicios a mostrar (se añaden los que ya tengan variables)
+function varsEditorHtml(id, p, names, title = true) {
+const se = (p && p.service_env) || {};
+names = [...new Set([...names, ...Object.keys(se)])];
+return (title ? `<div class="sect">Variables de entorno</div>` : "")
++ `<div class="hint" style="margin-bottom:4px">Por servicio. Pisan las del .env de su repo; se aplican al (re)arrancarlo.</div>`
++ names.map(n => `<div class="vars-svc" data-vars="${id}" data-svc="${esc(n)}">`
++ `<div class="vars-h">${esc(n)} <span class="hint">:${svcDef(n).port || "?"} · ${esc(svcDef(n).repo || "")}</span></div>`
++ `<div class="vars-rows">${Object.entries(se[n] || {}).map(([k, v]) => varRowHtml(k, v)).join("")}</div>`
++ `<button type="button" class="link" onclick="varsAdd(this)">+ añadir variable</button></div>`).join("");
+}
+function readVars(id) {
+const service_env = {};
+document.querySelectorAll(`[data-vars="${id}"]`).forEach(box => {
+const s = box.dataset.svc, out = {};
+box.querySelectorAll(".vars-row").forEach(r => {
+const k = r.querySelector(".vk").value.trim(), v = r.querySelector(".vv").value;
+if (!k && !v) return;
+if (!VAR_RE.test(k)) throw new Error(`${s}: clave inválida «${k}» (letras, números y _, sin empezar por número)`);
+if (k in out) throw new Error(`${s}: la clave ${k} está repetida`);
+out[k] = v;
+});
+if (Object.keys(out).length) service_env[s] = out;
+});
+return { service_env };
+}
+function varsBtn(p) {
+const n = varsCount(p);
+return `<button class="link" data-k="vars" onclick="openVars('${esc(p.name)}')" title="variables de entorno que pisan las del .env${n ? ` (${n})` : ""}">variables${n ? ` (${n})` : ""}</button>`;
+}
+let varsFor = null;
+function openVars(name) {
+varsFor = name;
+$("#varsModalTitle").textContent = `Variables de entorno · ${name}`;
+$("#varsBody").innerHTML = varsEditorHtml("vm", profiles[name], profSvcs(profiles[name]), false);
+$("#varsModal").style.display = "flex";
+const t = $("#varsBody input, #varsBody button"); if (t) t.focus();
+}
+function closeVars() { $("#varsModal").style.display = "none"; varsFor = null; }
+async function saveVars() {
+let body;
+try { body = readVars("vm"); } catch (e) { return toast(e.message, true); }
+const name = varsFor, p = profiles[name];
+try {
+await api(`/api/profiles/${enc(name)}/env`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+toast(`variables de "${name}" guardadas${p && isRunning(p) ? ": reinicia los servicios para aplicarlas" : ""}`);
+closeVars(); await loadProfiles(); refresh();
 } catch (e) { toast(e.message, true); }
 }
 
@@ -1880,6 +1979,7 @@ else if (e.key === "Escape") { q.value = ""; terms.forEach(t => t.setQuery(""));
 $("#allFlt").addEventListener("change", e => terms.forEach(t => t.setFilter(e.target.checked)));
 })();
 document.addEventListener("keydown", e => {
+if (varsFor && e.key === "Escape") return closeVars();
 if (!modalSvc) return;
 if (e.key === "Escape") return closeLogs();
 if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && terms.length) {
